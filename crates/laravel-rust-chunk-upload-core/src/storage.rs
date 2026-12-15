@@ -1,41 +1,37 @@
-//! Local filesystem chunk storage, per-upload locking, atomic staging, and stale chunk cleanup.
+//! Local filesystem chunk storage, fixed-stripe locking, atomic staging, and stale chunk cleanup.
 //!
 //! Ported from `pion/laravel-chunk-upload` v1.6.3 (MIT), `src/Storage/ChunkStorage.php`,
 //! `src/ChunkFile.php`, and `src/Commands/ClearChunksCommand.php`.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{CHUNK_EXTENSION, ChunkUploadError, CoreConfig, StorageKey, validate_chunks_directory};
+use crate::{
+    CHUNK_EXTENSION, ChunkUploadError, CoreConfig, LOCK_STRIPES, LOCKS_DIR_NAME, MANIFEST_EXTENSION,
+    StorageKey, UploadManifest, validate_chunks_directory,
+};
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
-fn next_nonce() -> u64 {
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
+
+pub(crate) fn next_nonce() -> u64 {
     let pid = u64::from(std::process::id());
     let seq = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
     (pid << 32) ^ seq
 }
 
-/// Global in-process lock table keyed by `(canonical_disk_root, storage_key_hex)` so concurrent
-/// threads in the same process serialize cleanly in addition to cross-process `File::lock()`.
-fn in_process_lock_for(key: &str) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = match table.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    Arc::clone(
-        guard
-            .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+/// Fixed-size array of in-process mutex stripes so concurrent threads serialize with strictly
+/// bounded process memory regardless of how many distinct upload keys are processed over time.
+fn in_process_stripe_lock(stripe: usize) -> &'static Mutex<()> {
+    static STRIPES: OnceLock<[Mutex<()>; LOCK_STRIPES]> = OnceLock::new();
+    let array = STRIPES.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
+    &array[stripe % LOCK_STRIPES]
 }
 
 /// Metadata for a single stored `.part` chunk file discovered in [`LocalChunkStorage`].
@@ -106,7 +102,7 @@ impl fmt::Display for ChunkFileEntry {
 /// Summary returned by stale chunk cleanup (`uploads:clear`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClearReport {
-    /// Total number of expired `.part` files discovered.
+    /// Total number of expired `.part` files confirmed stale.
     pub found: usize,
     /// Number of expired `.part` files deleted.
     pub deleted: usize,
@@ -136,8 +132,9 @@ impl ClearReport {
 /// Local filesystem storage for chunked uploads.
 ///
 /// Enforces that all writes, reads, merges, and stale-file deletions stay strictly inside
-/// `<disk_root>/<chunks_root>`, refuses symbolic links, and serializes concurrent writes and
-/// final merges per [`StorageKey`].
+/// `<disk_root>/<chunks_root>`, refuses symbolic links (`O_NOFOLLOW` on Unix + component and
+/// canonical-root checks), and serializes concurrent writes, merges, and stale-chunk cleanup on
+/// bounded fixed lock stripes.
 ///
 /// PHP equivalent: `Pion\Laravel\ChunkUpload\Storage\ChunkStorage`.
 #[derive(Debug, Clone)]
@@ -201,7 +198,8 @@ impl LocalChunkStorage {
     }
 
     /// Resolves a relative path safely under `disk_root`, ensuring it stays strictly inside
-    /// `<disk_root>/<chunks_root>` and contains no traversal segments or symlinks along the path.
+    /// `<disk_root>/<chunks_root>`, contains no traversal segments or symlinks along the path,
+    /// and that its deepest existing ancestor canonicalizes inside the canonical chunks root.
     ///
     /// # Errors
     ///
@@ -218,6 +216,8 @@ impl LocalChunkStorage {
         }
 
         let mut current = self.disk_root.clone();
+        let mut deepest_existing: Option<PathBuf> = None;
+
         for segment in normalized.split('/') {
             current.push(segment);
             match fs::symlink_metadata(&current) {
@@ -227,9 +227,11 @@ impl LocalChunkStorage {
                         current.display()
                     )));
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    deepest_existing = Some(current.clone());
+                }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    // Remaining components do not exist yet; continue validating syntax only.
+                    // Remaining components do not exist yet; syntax has already been validated.
                 }
                 Err(err) => {
                     return Err(ChunkUploadError::Storage(format!(
@@ -237,6 +239,25 @@ impl LocalChunkStorage {
                         current.display()
                     )));
                 }
+            }
+        }
+
+        let chunks_root_abs = self.chunks_root_path();
+        if chunks_root_abs.exists()
+            && let Some(existing) = deepest_existing
+        {
+            let canon_root = fs::canonicalize(&chunks_root_abs).map_err(|err| {
+                ChunkUploadError::Storage(format!("failed to canonicalize chunks root: {err}"))
+            })?;
+            let canon_existing = fs::canonicalize(&existing).map_err(|err| {
+                ChunkUploadError::Storage(format!("failed to canonicalize chunk path: {err}"))
+            })?;
+            if !canon_existing.starts_with(&canon_root) {
+                return Err(ChunkUploadError::UnsafePath(format!(
+                    "resolved path {} escaped canonical chunks root {}",
+                    canon_existing.display(),
+                    canon_root.display()
+                )));
             }
         }
 
@@ -313,47 +334,52 @@ impl LocalChunkStorage {
             }
         }
 
+        let canon_root = fs::canonicalize(self.chunks_root_path())
+            .map_err(|err| ChunkUploadError::Storage(format!("failed to canonicalize chunks root: {err}")))?;
+        let canon_dir = fs::canonicalize(&current).map_err(|err| {
+            ChunkUploadError::Storage(format!("failed to canonicalize chunk directory: {err}"))
+        })?;
+        if !canon_dir.starts_with(&canon_root) {
+            return Err(ChunkUploadError::UnsafePath(format!(
+                "created directory {} escaped canonical chunks root",
+                canon_dir.display()
+            )));
+        }
+
         Ok(current)
     }
 
-    /// Executes `f` while holding both an in-process mutex and an OS exclusive file lock for `key`.
+    /// Executes `f` while holding both an in-process mutex stripe and an OS exclusive file lock
+    /// on the fixed lock stripe file `<chunks_root>/.locks/stripe-<NN>.lock`.
+    ///
+    /// Lock stripe files are fixed in number (`LOCK_STRIPES = 64`) and are never unlinked,
+    /// avoiding inode-unlink races across processes and keeping lock memory and file count
+    /// strictly bounded.
     ///
     /// # Errors
     ///
     /// Returns lock acquisition errors or the error returned by `f`.
-    pub fn with_upload_lock<T>(
+    pub fn with_stripe_lock<T>(
         &self,
-        key: &StorageKey,
+        stripe: usize,
         f: impl FnOnce() -> Result<T, ChunkUploadError>,
     ) -> Result<T, ChunkUploadError> {
-        let parent_rel = key.merged_parent_dir(&self.chunks_root);
-        self.ensure_dir_inside_chunks(&parent_rel)?;
-
-        let lock_rel = key.lock_file_path(&self.chunks_root);
-        let lock_abs = self.resolve_inside_chunks(&lock_rel)?;
-
-        let lock_id = format!("{}::{}", self.disk_root.display(), key.as_hex());
-        let mutex = in_process_lock_for(&lock_id);
+        let stripe_idx = stripe % LOCK_STRIPES;
+        let mutex = in_process_stripe_lock(stripe_idx);
         let _in_proc_guard = match mutex.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_abs)
-            .map_err(|err| ChunkUploadError::Storage(format!("failed to open upload lock file: {err}")))?;
+        let locks_dir_rel = format!("{}/{LOCKS_DIR_NAME}", self.chunks_root);
+        self.ensure_dir_inside_chunks(&locks_dir_rel)?;
 
-        let meta = fs::symlink_metadata(&lock_abs)
-            .map_err(|err| ChunkUploadError::Storage(format!("failed to inspect lock file: {err}")))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(ChunkUploadError::UnsafePath(
-                "upload lock file must be a regular file".to_owned(),
-            ));
-        }
+        let lock_rel = StorageKey::lock_stripe_path(&self.chunks_root, stripe_idx);
+        let lock_abs = self.resolve_inside_chunks(&lock_rel)?;
+
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        let lock_file = open_regular_nofollow(&lock_abs, &mut opts)?;
 
         lock_file
             .lock()
@@ -364,39 +390,130 @@ impl LocalChunkStorage {
         result
     }
 
-    /// Writes `payload` atomically to `dest_rel` inside `chunks_root` using a sibling temporary
-    /// file and atomic rename, enforcing `max_bytes`.
+    /// Executes `f` while holding both an in-process mutex stripe and an OS exclusive file lock
+    /// for `key`.
     ///
     /// # Errors
     ///
-    /// Returns quota, unsafe path, or storage errors.
-    pub fn write_payload_atomic(
+    /// Returns lock acquisition errors or the error returned by `f`.
+    pub fn with_upload_lock<T>(
         &self,
-        dest_rel: &str,
+        key: &StorageKey,
+        f: impl FnOnce() -> Result<T, ChunkUploadError>,
+    ) -> Result<T, ChunkUploadError> {
+        self.with_stripe_lock(key.lock_stripe(), f)
+    }
+
+    /// Reads the persisted [`UploadManifest`] for `key`, returning `Ok(None)` only when no
+    /// manifest exists yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChunkUploadError::UnsafePath`] or [`ChunkUploadError::Storage`] on I/O or
+    /// corruption errors.
+    pub fn read_manifest(&self, key: &StorageKey) -> Result<Option<UploadManifest>, ChunkUploadError> {
+        let rel = key.manifest_path(&self.chunks_root);
+        let abs = self.resolve_inside_chunks(&rel)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let file = match open_regular_nofollow_opt(&abs, &mut opts)? {
+            Some(f) => f,
+            None => return Ok(None),
+        };
+
+        let mut bytes = Vec::new();
+        let mut limited = file.take(MAX_MANIFEST_BYTES + 1);
+        limited
+            .read_to_end(&mut bytes)
+            .map_err(|err| ChunkUploadError::Storage(format!("failed to read upload manifest: {err}")))?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_MANIFEST_BYTES {
+            return Err(ChunkUploadError::Storage(
+                "upload manifest exceeded maximum allowed size".to_owned(),
+            ));
+        }
+
+        UploadManifest::from_json_bytes(&bytes).map(Some)
+    }
+
+    /// Persists `manifest` for `key` atomically via sibling temp file and rename.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChunkUploadError::UnsafePath`] or [`ChunkUploadError::Storage`] on failure.
+    pub fn write_manifest_atomic(
+        &self,
+        key: &StorageKey,
+        manifest: &UploadManifest,
+    ) -> Result<(), ChunkUploadError> {
+        let parent_rel = key.merged_parent_dir(&self.chunks_root);
+        self.ensure_dir_inside_chunks(&parent_rel)?;
+
+        let dest_rel = key.manifest_path(&self.chunks_root);
+        let temp_rel = key.manifest_temp_path(&self.chunks_root, next_nonce());
+        let dest_abs = self.resolve_inside_chunks(&dest_rel)?;
+        let temp_abs = self.resolve_inside_chunks(&temp_rel)?;
+
+        let bytes = manifest.to_json_bytes()?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        let mut tmp_file = open_regular_nofollow(&temp_abs, &mut opts)?;
+
+        if let Err(err) = tmp_file.write_all(&bytes).and_then(|()| tmp_file.flush()) {
+            drop(tmp_file);
+            let _ = fs::remove_file(&temp_abs);
+            return Err(ChunkUploadError::Storage(format!(
+                "failed to write upload manifest: {err}"
+            )));
+        }
+        drop(tmp_file);
+
+        if let Ok(meta) = fs::symlink_metadata(&dest_abs)
+            && meta.file_type().is_symlink()
+        {
+            let _ = fs::remove_file(&temp_abs);
+            return Err(ChunkUploadError::UnsafePath(
+                "upload manifest destination is a symbolic link".to_owned(),
+            ));
+        }
+
+        if let Err(err) = fs::rename(&temp_abs, &dest_abs) {
+            let _ = fs::remove_file(&temp_abs);
+            return Err(ChunkUploadError::Storage(format!(
+                "failed to atomically install upload manifest: {err}"
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Stages `payload` into a unique temporary file `temp_rel` inside `chunks_root`, enforcing
+    /// `max_bytes`, and returns `(temp_abs, actual_bytes_written)`.
+    ///
+    /// The caller can validate total quotas before renaming `temp_abs` into place, or remove
+    /// `temp_abs` on rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns quota, unsafe-path, or storage errors (and cleans up `temp_rel` on failure).
+    pub(crate) fn stage_payload_temp(
+        &self,
         temp_rel: &str,
         payload: &crate::UploadPayload,
         max_bytes: u64,
-    ) -> Result<u64, ChunkUploadError> {
-        let dest_abs = self.resolve_inside_chunks(dest_rel)?;
+    ) -> Result<(PathBuf, u64), ChunkUploadError> {
         let temp_abs = self.resolve_inside_chunks(temp_rel)?;
-
-        if let Some(parent) = dest_abs.parent()
+        if let Some(parent) = temp_abs.parent()
             && let Ok(rel_parent) = parent.strip_prefix(&self.disk_root)
         {
             let rel_str = path_to_slash_string(rel_parent)?;
             self.ensure_dir_inside_chunks(&rel_str)?;
         }
 
-        let mut tmp_file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp_abs)
-            .map_err(|err| {
-                ChunkUploadError::Storage(format!("failed to create staging chunk file: {err}"))
-            })?;
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        let mut tmp_file = open_regular_nofollow(&temp_abs, &mut opts)?;
 
-        let copy_res = payload.copy_bounded_to(&mut tmp_file, max_bytes);
-        let written = match copy_res {
+        let written = match payload.copy_bounded_to(&mut tmp_file, max_bytes) {
             Ok(n) => n,
             Err(err) => {
                 drop(tmp_file);
@@ -414,42 +531,85 @@ impl LocalChunkStorage {
         }
         drop(tmp_file);
 
-        // Re-check destination is not a symlink before renaming.
+        Ok((temp_abs, written))
+    }
+
+    /// Atomically installs an already-staged temporary file `temp_abs` to `dest_rel` inside
+    /// `chunks_root`, refusing symbolic links at the destination.
+    pub(crate) fn install_staged_temp(
+        &self,
+        temp_abs: &Path,
+        dest_rel: &str,
+    ) -> Result<PathBuf, ChunkUploadError> {
+        let dest_abs = self.resolve_inside_chunks(dest_rel)?;
+        if let Some(parent) = dest_abs.parent()
+            && let Ok(rel_parent) = parent.strip_prefix(&self.disk_root)
+        {
+            let rel_str = path_to_slash_string(rel_parent)?;
+            self.ensure_dir_inside_chunks(&rel_str)?;
+        }
+
         if let Ok(meta) = fs::symlink_metadata(&dest_abs)
             && meta.file_type().is_symlink()
         {
-            let _ = fs::remove_file(&temp_abs);
+            let _ = fs::remove_file(temp_abs);
             return Err(ChunkUploadError::UnsafePath(
                 "destination chunk path is a symbolic link".to_owned(),
             ));
         }
 
-        if let Err(err) = fs::rename(&temp_abs, &dest_abs) {
-            let _ = fs::remove_file(&temp_abs);
+        if let Err(err) = fs::rename(temp_abs, &dest_abs) {
+            let _ = fs::remove_file(temp_abs);
             return Err(ChunkUploadError::Storage(format!(
                 "failed to atomically install chunk file: {err}"
             )));
         }
 
-        Ok(written)
+        Ok(dest_abs)
     }
 
-    /// Streams `part_paths` (in the exact order given) into a unique sibling temp file and
-    /// atomically renames it to `merged_rel`, enforcing `max_total_size` before and during copy.
+    /// Writes `payload` atomically to `dest_rel` inside `chunks_root` using a sibling temporary
+    /// file and atomic rename, enforcing `max_bytes`.
     ///
     /// # Errors
     ///
-    /// Returns [`ChunkUploadError::TotalSizeExceeded`], [`ChunkUploadError::UnsafePath`], or
-    /// [`ChunkUploadError::Storage`].
+    /// Returns quota, unsafe path, or storage errors.
+    pub fn write_payload_atomic(
+        &self,
+        dest_rel: &str,
+        temp_rel: &str,
+        payload: &crate::UploadPayload,
+        max_bytes: u64,
+    ) -> Result<u64, ChunkUploadError> {
+        let (temp_abs, written) = self.stage_payload_temp(temp_rel, payload, max_bytes)?;
+        self.install_staged_temp(&temp_abs, dest_rel)?;
+        Ok(written)
+    }
+
+    /// Streams validated parallel parts (`part_indices`, in exact order) belonging to `key` into a
+    /// unique sibling temp file and atomically renames it to `key.merged_file_path(...)`,
+    /// enforcing `max_total_size` before and during copy.
+    ///
+    /// Only parts stored under `key`'s validated upload directory are read; caller-supplied
+    /// arbitrary paths are never accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChunkUploadError::TotalSizeExceeded`], [`ChunkUploadError::InvalidChunkParameters`],
+    /// [`ChunkUploadError::UnsafePath`], or [`ChunkUploadError::Storage`].
     pub fn merge_parts_atomic(
         &self,
         key: &StorageKey,
-        part_paths: &[PathBuf],
+        part_indices: &[u64],
         max_total_size: u64,
     ) -> Result<(PathBuf, u64), ChunkUploadError> {
+        let mut resolved_parts = Vec::with_capacity(part_indices.len());
         let mut expected_total: u64 = 0;
-        for part in part_paths {
-            let meta = fs::symlink_metadata(part)
+
+        for &idx in part_indices {
+            let part_rel = key.part_path(&self.chunks_root, idx)?;
+            let part_abs = self.resolve_inside_chunks(&part_rel)?;
+            let meta = fs::symlink_metadata(&part_abs)
                 .map_err(|err| ChunkUploadError::Storage(format!("failed to stat chunk part: {err}")))?;
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 return Err(ChunkUploadError::UnsafePath(
@@ -463,6 +623,7 @@ impl LocalChunkStorage {
                     max: max_total_size,
                 });
             }
+            resolved_parts.push(part_abs);
         }
 
         let merged_rel = key.merged_file_path(&self.chunks_root);
@@ -470,24 +631,22 @@ impl LocalChunkStorage {
         let merged_abs = self.resolve_inside_chunks(&merged_rel)?;
         let temp_abs = self.resolve_inside_chunks(&temp_rel)?;
 
-        let mut out = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp_abs)
-            .map_err(|err| ChunkUploadError::Storage(format!("failed to open merge temp file: {err}")))?;
+        let mut out_opts = OpenOptions::new();
+        out_opts.create_new(true).write(true);
+        let mut out = open_regular_nofollow(&temp_abs, &mut out_opts)?;
 
         let mut buf = [0u8; 64 * 1024];
         let mut total_written: u64 = 0;
 
-        for part in part_paths {
-            let mut input = match File::open(part) {
+        for part in &resolved_parts {
+            let mut in_opts = OpenOptions::new();
+            in_opts.read(true);
+            let mut input = match open_regular_nofollow(part, &mut in_opts) {
                 Ok(f) => f,
                 Err(err) => {
                     drop(out);
                     let _ = fs::remove_file(&temp_abs);
-                    return Err(ChunkUploadError::Storage(format!(
-                        "failed to open chunk part for merge: {err}"
-                    )));
+                    return Err(err);
                 }
             };
 
@@ -572,12 +731,13 @@ impl LocalChunkStorage {
     }
 
     /// Lists all numeric `<index>.part` files inside `key`'s upload directory, sorted in
-    /// ascending numeric order (`1, 2, ..., 10`, matching PHP's `natcasesort`).
+    /// ascending numeric order (`1, 2, ..., 10`, matching PHP's `natcasesort`), returning
+    /// `(chunk_index, byte_size)`.
     ///
     /// # Errors
     ///
     /// Returns [`ChunkUploadError::UnsafePath`] or [`ChunkUploadError::Storage`].
-    pub fn list_parallel_parts(&self, key: &StorageKey) -> Result<Vec<(u64, PathBuf)>, ChunkUploadError> {
+    pub fn list_parallel_parts(&self, key: &StorageKey) -> Result<Vec<(u64, u64)>, ChunkUploadError> {
         let dir_rel = key.upload_dir(&self.chunks_root);
         let dir_abs = self.resolve_inside_chunks(&dir_rel)?;
 
@@ -614,7 +774,7 @@ impl LocalChunkStorage {
                 && let Ok(idx) = stem.parse::<u64>()
                 && idx >= 1
             {
-                parts.push((idx, path));
+                parts.push((idx, meta.len()));
             }
         }
 
@@ -623,7 +783,7 @@ impl LocalChunkStorage {
     }
 
     /// Lists all `.part` regular files recursively under `<disk_root>/<chunks_root>`, ignoring
-    /// symlinks and non-`.part` files.
+    /// symlinks, `.locks/`, and non-`.part` files.
     ///
     /// PHP equivalent: `ChunkStorage::filesByDirectory($this->directory(), true)`.
     ///
@@ -637,7 +797,7 @@ impl LocalChunkStorage {
         }
 
         let mut out = Vec::new();
-        self.collect_part_files(&root_abs, &mut out)?;
+        self.collect_files_with_suffix(&root_abs, &format!(".{CHUNK_EXTENSION}"), &mut out)?;
         out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
         Ok(out)
     }
@@ -677,8 +837,10 @@ impl LocalChunkStorage {
     /// Deletes all `.part` files older than `cutoff` strictly inside `chunks_root` and removes
     /// parent directories emptied by those deletions up to (never including) `chunks_root`.
     ///
-    /// Preserves fresh `.part` files, all non-`.part` files, and unrelated pre-existing empty
-    /// directories, matching `ClearChunksCommand` in `pion/laravel-chunk-upload` v1.6.3.
+    /// Each candidate file is re-checked (`symlink_metadata` + modification time `< cutoff`)
+    /// while holding its fixed lock stripe so concurrently refreshed active chunks are never
+    /// deleted. Stale internal `.chunk-upload-meta` state files older than `cutoff` are also
+    /// cleaned under their stripe lock without affecting `ClearReport` `.part` counts.
     ///
     /// # Errors
     ///
@@ -686,51 +848,67 @@ impl LocalChunkStorage {
     /// chunks root fails. Individual file deletion errors are collected in [`ClearReport::failed`].
     pub fn clear_before(&self, cutoff: SystemTime) -> Result<ClearReport, ChunkUploadError> {
         let stale = self.old_chunk_files_before(cutoff)?;
-        let mut report = ClearReport {
-            found: stale.len(),
-            deleted: 0,
-            deleted_paths: Vec::new(),
-            failed: Vec::new(),
-        };
+        let mut report = ClearReport::default();
 
         for entry in stale {
-            // Re-verify path stays inside chunks_root and is a regular non-symlink .part file.
-            let verified = match self.resolve_inside_chunks(&entry.relative_path) {
-                Ok(p) => p,
-                Err(err) => {
-                    report.failed.push((entry.relative_path.clone(), err.to_string()));
-                    continue;
-                }
-            };
-            let meta = match fs::symlink_metadata(&verified) {
-                Ok(m) => m,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    report.failed.push((entry.relative_path.clone(), err.to_string()));
-                    continue;
-                }
-            };
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                report.failed.push((
-                    entry.relative_path.clone(),
-                    "refused to delete non-regular or symlink entry".to_owned(),
-                ));
-                continue;
-            }
+            let stripe = StorageKey::stripe_for_relative_path(&self.chunks_root, &entry.relative_path);
+            let rel = entry.relative_path.clone();
 
-            match fs::remove_file(&verified) {
-                Ok(()) => {
-                    report.deleted += 1;
-                    report.deleted_paths.push(entry.relative_path.clone());
-                    if let Some((parent, _)) = entry.relative_path.rsplit_once('/') {
-                        let _ = self.delete_empty_directories(parent);
+            let outcome = self.with_stripe_lock(stripe, || {
+                let verified = self.resolve_inside_chunks(&rel)?;
+                let meta = match fs::symlink_metadata(&verified) {
+                    Ok(m) => m,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        return Ok(ClearItemOutcome::Skipped);
                     }
+                    Err(err) => {
+                        return Err(ChunkUploadError::Storage(format!(
+                            "failed to stat stale chunk: {err}"
+                        )));
+                    }
+                };
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(ChunkUploadError::UnsafePath(
+                        "refused to delete non-regular or symlink entry".to_owned(),
+                    ));
                 }
+
+                // Re-verify modification time under the lock so a concurrently refreshed chunk
+                // is never removed.
+                let modified = meta
+                    .modified()
+                    .map_err(|err| ChunkUploadError::Storage(format!("failed to read chunk mtime: {err}")))?;
+                if modified >= cutoff {
+                    return Ok(ClearItemOutcome::Skipped);
+                }
+
+                fs::remove_file(&verified).map_err(|err| {
+                    ChunkUploadError::Storage(format!("failed to delete stale chunk: {err}"))
+                })?;
+
+                if let Some((parent, _)) = rel.rsplit_once('/') {
+                    let _ = self.delete_empty_directories(parent);
+                }
+
+                Ok(ClearItemOutcome::Deleted)
+            });
+
+            match outcome {
+                Ok(ClearItemOutcome::Deleted) => {
+                    report.found += 1;
+                    report.deleted += 1;
+                    report.deleted_paths.push(rel);
+                }
+                Ok(ClearItemOutcome::Skipped) => {}
                 Err(err) => {
-                    report.failed.push((entry.relative_path.clone(), err.to_string()));
+                    report.found += 1;
+                    report.failed.push((rel, err.to_string()));
                 }
             }
         }
+
+        // Best-effort cleanup of stale internal manifest files without modifying `.part` counts.
+        self.clear_stale_manifests_before(cutoff)?;
 
         Ok(report)
     }
@@ -750,7 +928,10 @@ impl LocalChunkStorage {
     }
 
     /// Deletes empty subdirectories starting at `relative_dir` walking upward until (and never
-    /// including) `chunks_root`.
+    /// including) `chunks_root` or `.locks`.
+    ///
+    /// Uses atomic non-recursive `fs::remove_dir`, so directories containing newly created
+    /// entries or non-`.part` files are never removed.
     ///
     /// PHP equivalent: `ChunkStorage::deleteEmptyDirectories()`.
     ///
@@ -761,8 +942,13 @@ impl LocalChunkStorage {
     pub fn delete_empty_directories(&self, relative_dir: &str) -> Result<(), ChunkUploadError> {
         let mut current = normalize_relative_subpath(relative_dir)?;
         let prefix = format!("{}/", self.chunks_root);
+        let locks_dir = format!("{}/{LOCKS_DIR_NAME}", self.chunks_root);
 
-        while !current.is_empty() && current != self.chunks_root && current.starts_with(&prefix) {
+        while !current.is_empty()
+            && current != self.chunks_root
+            && current != locks_dir
+            && current.starts_with(&prefix)
+        {
             let abs = self.resolve_inside_chunks(&current)?;
             let meta = match fs::symlink_metadata(&abs) {
                 Ok(m) => m,
@@ -779,12 +965,7 @@ impl LocalChunkStorage {
                 )));
             }
 
-            let mut entries = fs::read_dir(&abs)
-                .map_err(|err| ChunkUploadError::Storage(format!("failed to read directory: {err}")))?;
-            if entries.next().is_some() {
-                break;
-            }
-
+            // Atomic non-recursive rmdir: fails safely with DirectoryNotEmpty if anything exists.
             match fs::remove_dir(&abs) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -800,36 +981,86 @@ impl LocalChunkStorage {
         Ok(())
     }
 
-    /// Removes the upload parts directory for `key` (best-effort cleanup after merge) and any
-    /// newly empty parent directories up to `chunks_root`.
+    /// Removes regular chunk/temp files inside `key`'s upload parts directory and removes the
+    /// directory with non-recursive `fs::remove_dir` (refusing symlinks).
     pub(crate) fn cleanup_upload_dir(&self, key: &StorageKey) {
         let dir_rel = key.upload_dir(&self.chunks_root);
-        if let Ok(dir_abs) = self.resolve_inside_chunks(&dir_rel)
-            && let Ok(meta) = fs::symlink_metadata(&dir_abs)
-            && !meta.file_type().is_symlink()
-            && meta.file_type().is_dir()
-        {
-            let _ = fs::remove_dir_all(&dir_abs);
+        let Ok(dir_abs) = self.resolve_inside_chunks(&dir_rel) else {
+            return;
+        };
+        let Ok(meta) = fs::symlink_metadata(&dir_abs) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return;
         }
-    }
-
-    /// Removes the advisory lock file for `key` if present.
-    pub(crate) fn cleanup_lock_file(&self, key: &StorageKey) {
-        let lock_rel = key.lock_file_path(&self.chunks_root);
-        if let Ok(lock_abs) = self.resolve_inside_chunks(&lock_rel)
-            && let Ok(meta) = fs::symlink_metadata(&lock_abs)
-            && !meta.file_type().is_symlink()
-            && meta.file_type().is_file()
-        {
-            let _ = fs::remove_file(&lock_abs);
+        if let Ok(entries) = fs::read_dir(&dir_abs) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(em) = fs::symlink_metadata(&path)
+                    && !em.file_type().is_symlink()
+                    && em.file_type().is_file()
+                {
+                    let _ = fs::remove_file(&path);
+                }
+            }
         }
+        let _ = fs::remove_dir(&dir_abs);
     }
 
     pub(crate) fn next_temp_nonce(&self) -> u64 {
         next_nonce()
     }
 
-    fn collect_part_files(&self, dir: &Path, out: &mut Vec<ChunkFileEntry>) -> Result<(), ChunkUploadError> {
+    fn clear_stale_manifests_before(&self, cutoff: SystemTime) -> Result<(), ChunkUploadError> {
+        let root_abs = self.resolve_inside_chunks(&self.chunks_root)?;
+        if !root_abs.exists() {
+            return Ok(());
+        }
+        let mut manifests = Vec::new();
+        self.collect_files_with_suffix(&root_abs, &format!(".{MANIFEST_EXTENSION}"), &mut manifests)?;
+        for entry in manifests {
+            if entry.modified_at >= cutoff {
+                continue;
+            }
+            let stripe = StorageKey::stripe_for_relative_path(&self.chunks_root, &entry.relative_path);
+            let rel = entry.relative_path;
+            let _ = self.with_stripe_lock(stripe, || {
+                let verified = self.resolve_inside_chunks(&rel)?;
+                let meta = match fs::symlink_metadata(&verified) {
+                    Ok(m) => m,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(err) => {
+                        return Err(ChunkUploadError::Storage(format!(
+                            "failed to stat stale manifest: {err}"
+                        )));
+                    }
+                };
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Ok(());
+                }
+                let Ok(modified) = meta.modified() else {
+                    return Ok(());
+                };
+                if modified >= cutoff {
+                    return Ok(());
+                }
+                let _ = fs::remove_file(&verified);
+                if let Some((parent, _)) = rel.rsplit_once('/') {
+                    let _ = self.delete_empty_directories(parent);
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+
+    fn collect_files_with_suffix(
+        &self,
+        dir: &Path,
+        suffix: &str,
+        out: &mut Vec<ChunkFileEntry>,
+    ) -> Result<(), ChunkUploadError> {
         let read_dir = fs::read_dir(dir).map_err(|err| {
             ChunkUploadError::Storage(format!(
                 "failed to scan chunks directory {}: {err}",
@@ -837,7 +1068,6 @@ impl LocalChunkStorage {
             ))
         })?;
 
-        let suffix = format!(".{CHUNK_EXTENSION}");
         for entry_res in read_dir {
             let entry = entry_res.map_err(|err| {
                 ChunkUploadError::Storage(format!("failed to read chunks directory entry: {err}"))
@@ -849,29 +1079,98 @@ impl LocalChunkStorage {
             if meta.file_type().is_symlink() {
                 continue;
             }
-            if meta.file_type().is_dir() {
-                self.collect_part_files(&path, out)?;
-                continue;
-            }
-            if !meta.file_type().is_file() {
-                continue;
-            }
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if !name.ends_with(&suffix) {
+            if meta.file_type().is_dir() {
+                if name == LOCKS_DIR_NAME {
+                    continue;
+                }
+                self.collect_files_with_suffix(&path, suffix, out)?;
+                continue;
+            }
+            if !meta.file_type().is_file() || !name.ends_with(suffix) {
                 continue;
             }
             let rel = path.strip_prefix(&self.disk_root).map_err(|_| {
                 ChunkUploadError::UnsafePath("discovered chunk file escaped disk root".to_owned())
             })?;
             let rel_str = path_to_slash_string(rel)?;
-            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            let modified = meta.modified().map_err(|err| {
+                ChunkUploadError::Storage(format!("failed to read mtime for {}: {err}", path.display()))
+            })?;
             out.push(ChunkFileEntry::new(rel_str, path, modified));
         }
 
         Ok(())
     }
+}
+
+enum ClearItemOutcome {
+    Deleted,
+    Skipped,
+}
+
+pub(crate) fn open_regular_nofollow(path: &Path, opts: &mut OpenOptions) -> Result<File, ChunkUploadError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return ChunkUploadError::UnsafePath(format!("symbolic link rejected at {}", path.display()));
+        }
+        ChunkUploadError::Storage(format!("failed to open {}: {err}", path.display()))
+    })?;
+
+    let meta = file.metadata().map_err(|err| {
+        ChunkUploadError::Storage(format!("failed to inspect opened file {}: {err}", path.display()))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(ChunkUploadError::UnsafePath(format!(
+            "expected regular file at {}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+fn open_regular_nofollow_opt(path: &Path, opts: &mut OpenOptions) -> Result<Option<File>, ChunkUploadError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            #[cfg(unix)]
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(ChunkUploadError::UnsafePath(format!(
+                    "symbolic link rejected at {}",
+                    path.display()
+                )));
+            }
+            return Err(ChunkUploadError::Storage(format!(
+                "failed to open {}: {err}",
+                path.display()
+            )));
+        }
+    };
+
+    let meta = file.metadata().map_err(|err| {
+        ChunkUploadError::Storage(format!("failed to inspect opened file {}: {err}", path.display()))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(ChunkUploadError::UnsafePath(format!(
+            "expected regular file at {}",
+            path.display()
+        )));
+    }
+    Ok(Some(file))
 }
 
 /// Validates and normalizes a relative path using `/` separators with no `.` or `..` segments.

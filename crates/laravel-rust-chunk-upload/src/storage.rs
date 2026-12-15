@@ -1,10 +1,15 @@
 //! Async chunk storage backed by [`laravel::storage::Disk`].
 //!
 //! Works with local disks, S3 disks, read-through disks, and [`laravel::storage::fake`].
+//!
+//! Concurrency note: [`DiskChunkStorage`] coordinates concurrent requests within a single process
+//! using fixed-size async lock stripes (`LOCK_STRIPES = 64`). Multi-process deployments sharing a
+//! remote or shared disk must route chunks for the same upload key to one worker or provide
+//! external distributed coordination.
 
-use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,25 +17,28 @@ use laravel::storage::{Bytes, Disk};
 use laravel::stream::{Stream, StreamExt};
 use laravel_rust_chunk_upload_core::{
     CHUNK_EXTENSION, ChunkProgressResponse, ChunkUploadError, ClearReport, CoreConfig, DetectedHandler,
-    HandlerKind, SaveMode, StorageKey, UploadPayload, UploadSource, floor_percentage, has_contiguous_parts,
+    HandlerKind, LOCK_STRIPES, LOCKS_DIR_NAME, MANIFEST_EXTENSION, ManifestMode, SaveMode, StorageKey,
+    UploadManifest, UploadPayload, UploadSource, floor_percentage, has_contiguous_parts,
     sanitize_display_name, validate_chunks_directory,
 };
 use tokio::io::AsyncRead;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info};
 
-fn async_lock_for(key: &str) -> Arc<AsyncMutex<()>> {
-    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
-    let table = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
-    let mut guard = match table.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    Arc::clone(
-        guard
-            .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-    )
+static DISK_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn next_disk_nonce() -> u64 {
+    let pid = u64::from(std::process::id());
+    let seq = DISK_NONCE.fetch_add(1, Ordering::Relaxed);
+    (pid << 32) ^ seq
+}
+
+/// Fixed-size array of async mutex stripes so concurrency coordination uses strictly bounded
+/// memory regardless of the number of upload keys seen over the process lifetime.
+fn async_stripe_lock(stripe: usize) -> &'static AsyncMutex<()> {
+    static STRIPES: OnceLock<[AsyncMutex<()>; LOCK_STRIPES]> = OnceLock::new();
+    let array = STRIPES.get_or_init(|| std::array::from_fn(|_| AsyncMutex::new(())));
+    &array[stripe % LOCK_STRIPES]
 }
 
 /// Metadata for a `.part` file stored on a [`laravel::storage::Disk`].
@@ -61,6 +69,7 @@ impl DiskChunkFile {
 pub struct StoredUpload {
     disk: Disk,
     disk_name: String,
+    storage_key: StorageKey,
     path: String,
     client_original_name: String,
     client_mime_type: Option<String>,
@@ -78,6 +87,16 @@ impl StoredUpload {
     #[must_use]
     pub fn disk_name(&self) -> &str {
         &self.disk_name
+    }
+
+    /// Returns the server-derived SHA-256 [`StorageKey`] for this completed upload.
+    ///
+    /// Suitable for building collision-free final storage paths (for example
+    /// `format!("uploads/{}.bin", file.storage_key().as_hex())`) while keeping
+    /// [`safe_client_name`](Self::safe_client_name) strictly for display metadata.
+    #[must_use]
+    pub const fn storage_key(&self) -> &StorageKey {
+        &self.storage_key
     }
 
     /// Returns the path of the assembled file relative to the disk root.
@@ -110,7 +129,7 @@ impl StoredUpload {
         self.size
     }
 
-    /// Reads the entire assembled file into memory via `Disk::get_with_limit`.
+    /// Reads the entire assembled file into memory.
     ///
     /// # Errors
     ///
@@ -309,7 +328,7 @@ impl DiskChunkStorage {
     ///
     /// # Errors
     ///
-    /// Returns quota, range, missing-chunk, unsafe-path, or storage errors.
+    /// Returns quota, range, missing-chunk, already-completed, unsafe-path, or storage errors.
     pub async fn save_chunk(
         &self,
         payload: UploadPayload,
@@ -318,7 +337,10 @@ impl DiskChunkStorage {
         handler.validate_for_save(&self.config)?;
 
         let single_limit = if handler.save_mode() == SaveMode::Single {
-            self.config.quotas.max_total_size
+            self.config
+                .quotas
+                .max_single_file_size
+                .min(self.config.quotas.max_total_size)
         } else {
             self.config.quotas.max_chunk_size
         };
@@ -326,7 +348,7 @@ impl DiskChunkStorage {
             return if handler.save_mode() == SaveMode::Single {
                 Err(ChunkUploadError::TotalSizeExceeded {
                     actual: payload.size(),
-                    max: self.config.quotas.max_total_size,
+                    max: single_limit,
                 })
             } else {
                 Err(ChunkUploadError::ChunkTooLarge {
@@ -337,7 +359,7 @@ impl DiskChunkStorage {
         }
 
         match handler.save_mode() {
-            SaveMode::Single => self.save_single(payload, handler).await,
+            SaveMode::Single => self.save_single(payload, handler, single_limit).await,
             SaveMode::Sequential => self.save_sequential(payload, handler).await,
             SaveMode::Parallel => self.save_parallel(payload, handler).await,
             other => Err(ChunkUploadError::Storage(format!(
@@ -346,33 +368,79 @@ impl DiskChunkStorage {
         }
     }
 
+    async fn read_manifest(&self, key: &StorageKey) -> Result<Option<UploadManifest>, ChunkUploadError> {
+        let path = key.manifest_path(&self.chunks_root);
+        self.assert_inside_chunks(&path)?;
+        let exists = self.disk.exists(&path).await.map_err(|err| {
+            ChunkUploadError::Storage(format!("failed to check upload manifest existence: {err}"))
+        })?;
+        if !exists {
+            return Ok(None);
+        }
+        let bytes = self
+            .disk
+            .get(&path)
+            .await
+            .map_err(|err| ChunkUploadError::Storage(format!("failed to read upload manifest: {err}")))?;
+        UploadManifest::from_json_bytes(&bytes).map(Some)
+    }
+
+    async fn write_manifest(
+        &self,
+        key: &StorageKey,
+        manifest: &UploadManifest,
+    ) -> Result<(), ChunkUploadError> {
+        let path = key.manifest_path(&self.chunks_root);
+        self.assert_inside_chunks(&path)?;
+        let bytes = manifest.to_json_bytes()?;
+        self.disk
+            .put(&path, bytes)
+            .await
+            .map_err(|err| ChunkUploadError::Storage(format!("failed to write upload manifest: {err}")))
+    }
+
     async fn save_single(
         &self,
         payload: UploadPayload,
         handler: DetectedHandler,
+        single_limit: u64,
     ) -> Result<DiskSaveResult, ChunkUploadError> {
-        let key = StorageKey::derive(
-            "single",
-            payload.client_original_name(),
-            &laravel_rust_chunk_upload_core::NamingScope::Custom(format!(
-                "{}",
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos())
-            )),
-            None,
-            &self.config,
-        )?;
+        let now_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let key = StorageKey::unique_single(payload.client_original_name(), next_disk_nonce(), now_nanos);
         let merged_path = key.merged_file_path(&self.chunks_root);
+        let temp_path = key.merge_temp_path(&self.chunks_root, next_disk_nonce());
         self.assert_inside_chunks(&merged_path)?;
+        self.assert_inside_chunks(&temp_path)?;
 
-        let written = self
-            .write_payload_bounded(&merged_path, &payload, self.config.quotas.max_total_size)
-            .await?;
+        let written = match self
+            .write_payload_bounded(&temp_path, &payload, single_limit)
+            .await
+        {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = self.disk.delete(&temp_path).await;
+                return Err(match err {
+                    ChunkUploadError::ChunkTooLarge { actual, max } => {
+                        ChunkUploadError::TotalSizeExceeded { actual, max }
+                    }
+                    other => other,
+                });
+            }
+        };
+
+        if let Err(err) = self.disk.move_to(&temp_path, &merged_path).await {
+            let _ = self.disk.delete(&temp_path).await;
+            return Err(ChunkUploadError::Storage(format!(
+                "failed to finalize single upload: {err}"
+            )));
+        }
 
         let stored = StoredUpload {
             disk: self.disk.clone(),
             disk_name: self.disk_name.clone(),
+            storage_key: key,
             path: merged_path,
             client_original_name: payload.client_original_name().to_owned(),
             client_mime_type: payload.client_mime_type().map(str::to_owned),
@@ -409,91 +477,245 @@ impl DiskChunkStorage {
             }
         }
 
-        let lock = async_lock_for(&format!("{}::{}", self.disk_name, key.as_hex()));
-        let _guard = lock.lock().await;
+        let _guard = async_stripe_lock(key.lock_stripe()).lock().await;
+
+        let existing_manifest = self.read_manifest(&key).await?;
+        if let Some(ref m) = existing_manifest
+            && m.completed
+        {
+            return Err(ChunkUploadError::UploadAlreadyCompleted);
+        }
 
         let staging_path = key.sequential_staging_path(&self.chunks_root);
         let merged_path = key.merged_file_path(&self.chunks_root);
-        let upload_dir = key.upload_dir(&self.chunks_root);
+        let temp_staging = key.sequential_temp_path(&self.chunks_root, next_disk_nonce());
         self.assert_inside_chunks(&staging_path)?;
         self.assert_inside_chunks(&merged_path)?;
+        self.assert_inside_chunks(&temp_staging)?;
 
-        if handler.is_first_chunk() {
-            let _ = self.disk.delete(&staging_path).await;
-            let _ = self.disk.delete(&merged_path).await;
-        }
+        let mut manifest = if let Some(range) = handler.content_range() {
+            if range.is_first_chunk() {
+                if self.disk.exists(&staging_path).await.map_err(|err| {
+                    ChunkUploadError::Storage(format!("failed to check staging file: {err}"))
+                })? {
+                    self.disk.delete(&staging_path).await.map_err(|err| {
+                        ChunkUploadError::Storage(format!("failed to reset staging file: {err}"))
+                    })?;
+                }
+                UploadManifest::new_sequential_range(range.bytes_total())
+            } else {
+                let m = existing_manifest.ok_or_else(|| {
+                    ChunkUploadError::InvalidContentRange(format!(
+                        "non-contiguous Content-Range: expected start 0, got {}",
+                        range.bytes_start()
+                    ))
+                })?;
+                if m.mode != ManifestMode::SequentialRange
+                    || m.declared_total_bytes != Some(range.bytes_total())
+                {
+                    return Err(ChunkUploadError::InvalidContentRange(
+                        "Content-Range total does not match established upload".to_owned(),
+                    ));
+                }
+                m
+            }
+        } else {
+            let current_chunk = handler.current_chunk().ok_or_else(|| {
+                ChunkUploadError::InvalidChunkParameters("sequential upload missing chunk index".to_owned())
+            })?;
+            let total_chunks = handler.total_chunks().ok_or_else(|| {
+                ChunkUploadError::InvalidChunkParameters("sequential upload missing total chunks".to_owned())
+            })?;
 
-        let existing_size = match self.disk.metadata(&staging_path).await {
-            Ok(meta) => meta.size,
-            Err(_) => 0,
+            if handler.is_first_chunk() {
+                if self.disk.exists(&staging_path).await.map_err(|err| {
+                    ChunkUploadError::Storage(format!("failed to check staging file: {err}"))
+                })? {
+                    self.disk.delete(&staging_path).await.map_err(|err| {
+                        ChunkUploadError::Storage(format!("failed to reset staging file: {err}"))
+                    })?;
+                }
+                UploadManifest::new_sequential_indexed(total_chunks, handler.declared_total_size())
+            } else {
+                let m = existing_manifest.ok_or_else(|| {
+                    ChunkUploadError::InvalidChunkParameters(format!(
+                        "out-of-order sequential chunk {current_chunk}: upload has not received chunk 1"
+                    ))
+                })?;
+                if m.mode != ManifestMode::SequentialIndexed || m.total_chunks != Some(total_chunks) {
+                    return Err(ChunkUploadError::InvalidChunkParameters(
+                        "sequential chunk total does not match established upload".to_owned(),
+                    ));
+                }
+                if m.next_chunk_index != Some(current_chunk) {
+                    return Err(ChunkUploadError::InvalidChunkParameters(format!(
+                        "out-of-order sequential chunk {current_chunk}: expected chunk {:?}",
+                        m.next_chunk_index
+                    )));
+                }
+                m
+            }
         };
 
-        if let Some(range) = handler.content_range() {
-            if range.bytes_start < existing_size {
-                return Err(ChunkUploadError::InvalidContentRange(format!(
-                    "overlapping Content-Range: start {} is behind received {} bytes",
-                    range.bytes_start, existing_size
-                )));
-            }
-            if range.bytes_start > existing_size {
-                return Err(ChunkUploadError::InvalidContentRange(format!(
-                    "non-contiguous Content-Range: expected start {}, got {}",
-                    existing_size, range.bytes_start
-                )));
-            }
-        }
-
-        let projected = existing_size.saturating_add(payload.size());
-        if projected > self.config.quotas.max_total_size {
-            return Err(ChunkUploadError::TotalSizeExceeded {
-                actual: projected,
-                max: self.config.quotas.max_total_size,
+        let next_received = manifest.received_chunks.saturating_add(1);
+        if next_received > self.config.quotas.max_chunk_count {
+            return Err(ChunkUploadError::ChunkCountExceeded {
+                count: next_received,
+                max: self.config.quotas.max_chunk_count,
             });
         }
 
-        let new_total = if existing_size == 0 {
-            self.write_payload_bounded(&staging_path, &payload, self.config.quotas.max_chunk_size)
-                .await?
+        let staging_exists = self.disk.exists(&staging_path).await.map_err(|err| {
+            ChunkUploadError::Storage(format!("failed to check sequential staging file: {err}"))
+        })?;
+        let existing_size = if staging_exists {
+            self.disk
+                .metadata(&staging_path)
+                .await
+                .map_err(|err| {
+                    ChunkUploadError::Storage(format!("failed to stat sequential staging file: {err}"))
+                })?
+                .size
         } else {
-            self.append_payload_atomic(
-                &staging_path,
-                &payload,
-                existing_size,
-                self.config.quotas.max_total_size,
-            )
-            .await?
+            0
         };
+
+        if existing_size != manifest.bytes_written {
+            return Err(ChunkUploadError::Storage(format!(
+                "sequential staging size {existing_size} does not match manifest offset {}",
+                manifest.bytes_written
+            )));
+        }
+
+        if let Some(range) = handler.content_range() {
+            if range.bytes_start() < existing_size {
+                return Err(ChunkUploadError::InvalidContentRange(format!(
+                    "overlapping Content-Range: start {} is behind received {} bytes",
+                    range.bytes_start(),
+                    existing_size
+                )));
+            }
+            if range.bytes_start() > existing_size {
+                return Err(ChunkUploadError::InvalidContentRange(format!(
+                    "non-contiguous Content-Range: expected start {}, got {}",
+                    existing_size,
+                    range.bytes_start()
+                )));
+            }
+        }
+
+        let remaining_quota = self.config.quotas.max_total_size.saturating_sub(existing_size);
+        let chunk_cap = self.config.quotas.max_chunk_size.min(remaining_quota);
+
+        // Stream into `temp_staging` first so any I/O failure or length mismatch leaves the
+        // previous `staging_path` and `manifest` completely intact.
+        let (chunk_written, new_total) = if existing_size == 0 {
+            let written = match self
+                .write_payload_bounded(&temp_staging, &payload, chunk_cap)
+                .await
+            {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = self.disk.delete(&temp_staging).await;
+                    return Err(map_remaining_quota_err(
+                        err,
+                        existing_size,
+                        self.config.quotas.max_chunk_size,
+                        self.config.quotas.max_total_size,
+                    ));
+                }
+            };
+            (written, written)
+        } else {
+            match self
+                .append_payload_to_temp(
+                    &staging_path,
+                    &temp_staging,
+                    &payload,
+                    chunk_cap,
+                    self.config.quotas.max_total_size,
+                )
+                .await
+            {
+                Ok(counts) => counts,
+                Err(err) => {
+                    let _ = self.disk.delete(&temp_staging).await;
+                    return Err(map_remaining_quota_err(
+                        err,
+                        existing_size,
+                        self.config.quotas.max_chunk_size,
+                        self.config.quotas.max_total_size,
+                    ));
+                }
+            }
+        };
+
+        if let Some(range) = handler.content_range()
+            && chunk_written != range.expected_chunk_len()
+        {
+            let _ = self.disk.delete(&temp_staging).await;
+            return Err(ChunkUploadError::InvalidContentRange(format!(
+                "streamed chunk length {chunk_written} does not match Content-Range length {}",
+                range.expected_chunk_len()
+            )));
+        }
+
+        manifest.received_chunks = next_received;
+        manifest.bytes_written = new_total;
+        if let Some(current_chunk) = handler.current_chunk() {
+            manifest.next_chunk_index = Some(current_chunk.saturating_add(1));
+        }
 
         let is_last = handler.is_last_chunk();
         let stored_upload = if is_last {
             if let Some(range) = handler.content_range()
-                && new_total != range.bytes_total
+                && new_total != range.bytes_total()
             {
+                let _ = self.disk.delete(&temp_staging).await;
                 return Err(ChunkUploadError::InvalidContentRange(format!(
                     "assembled size {new_total} does not match Content-Range total {}",
-                    range.bytes_total
+                    range.bytes_total()
+                )));
+            }
+            if handler.content_range().is_none()
+                && let Some(expected_total) = manifest.declared_total_bytes
+                && new_total != expected_total
+            {
+                let _ = self.disk.delete(&temp_staging).await;
+                return Err(ChunkUploadError::InvalidChunkParameters(format!(
+                    "assembled size {new_total} does not match declared total size {expected_total}"
                 )));
             }
 
-            self.disk
-                .move_to(&staging_path, &merged_path)
-                .await
-                .map_err(|err| {
-                    ChunkUploadError::Storage(format!(
-                        "failed to atomically finalize sequential upload: {err}"
-                    ))
-                })?;
-            let _ = self.disk.delete_directory(&upload_dir).await;
+            if let Err(err) = self.disk.move_to(&temp_staging, &merged_path).await {
+                let _ = self.disk.delete(&temp_staging).await;
+                return Err(ChunkUploadError::Storage(format!(
+                    "failed to atomically finalize sequential upload: {err}"
+                )));
+            }
+            manifest.completed = true;
+            self.write_manifest(&key, &manifest).await?;
+            if staging_exists {
+                let _ = self.disk.delete(&staging_path).await;
+            }
 
             Some(StoredUpload {
                 disk: self.disk.clone(),
                 disk_name: self.disk_name.clone(),
+                storage_key: key,
                 path: merged_path,
                 client_original_name: payload.client_original_name().to_owned(),
                 client_mime_type: payload.client_mime_type().map(str::to_owned),
                 size: new_total,
             })
         } else {
+            if let Err(err) = self.disk.move_to(&temp_staging, &staging_path).await {
+                let _ = self.disk.delete(&temp_staging).await;
+                return Err(ChunkUploadError::Storage(format!(
+                    "failed to commit sequential staging file: {err}"
+                )));
+            }
+            self.write_manifest(&key, &manifest).await?;
             None
         };
 
@@ -523,19 +745,68 @@ impl DiskChunkStorage {
         })?;
 
         let part_path = key.part_path(&self.chunks_root, chunk_index)?;
+        let temp_part = key.part_temp_path(&self.chunks_root, chunk_index, next_disk_nonce());
         self.assert_inside_chunks(&part_path)?;
+        self.assert_inside_chunks(&temp_part)?;
 
-        let lock = async_lock_for(&format!("{}::{}", self.disk_name, key.as_hex()));
+        let lock = async_stripe_lock(key.lock_stripe());
 
         let mut finished = false;
         let mut stored_upload: Option<StoredUpload> = None;
 
         let need_poll = {
             let _guard = lock.lock().await;
-            self.write_payload_bounded(&part_path, &payload, self.config.quotas.max_chunk_size)
-                .await?;
 
-            let parts = self.list_parallel_parts(&key, total_chunks).await?;
+            let mut manifest = match self.read_manifest(&key).await? {
+                Some(existing) => {
+                    existing.validate_parallel_chunk(total_chunks, handler.declared_total_size())?;
+                    existing
+                }
+                None => UploadManifest::new_parallel(total_chunks, handler.declared_total_size()),
+            };
+
+            // Stage incoming part to a temp path first to measure exact streamed bytes and enforce
+            // `max_total_size` BEFORE installing `part_path`.
+            let incoming_written = match self
+                .write_payload_bounded(&temp_part, &payload, self.config.quotas.max_chunk_size)
+                .await
+            {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = self.disk.delete(&temp_part).await;
+                    return Err(err);
+                }
+            };
+
+            let existing_parts = self.list_parallel_parts_with_sizes(&key).await?;
+            let stored_total: u64 = existing_parts
+                .iter()
+                .fold(0u64, |acc, (_, _, size)| acc.saturating_add(*size));
+            let prev_part_size = existing_parts
+                .iter()
+                .find(|(idx, _, _)| *idx == chunk_index)
+                .map_or(0, |(_, _, size)| *size);
+            let projected_total = stored_total
+                .saturating_sub(prev_part_size)
+                .saturating_add(incoming_written);
+
+            if projected_total > self.config.quotas.max_total_size {
+                let _ = self.disk.delete(&temp_part).await;
+                return Err(ChunkUploadError::TotalSizeExceeded {
+                    actual: projected_total,
+                    max: self.config.quotas.max_total_size,
+                });
+            }
+
+            if let Err(err) = self.disk.move_to(&temp_part, &part_path).await {
+                let _ = self.disk.delete(&temp_part).await;
+                return Err(ChunkUploadError::Storage(format!(
+                    "failed to install parallel chunk part: {err}"
+                )));
+            }
+            self.write_manifest(&key, &manifest).await?;
+
+            let parts = self.list_parallel_parts(&key).await?;
             let found_count = u64::try_from(parts.len()).unwrap_or(u64::MAX);
             let pct = floor_percentage(found_count, total_chunks);
             handler.set_percentage_done(pct);
@@ -557,7 +828,7 @@ impl DiskChunkStorage {
                 if handler.is_last_chunk() {
                     if all_present {
                         stored_upload = Some(
-                            self.merge_parallel_parts(&key, &parts, &handler, &payload)
+                            self.merge_parallel_parts(&key, &parts, &mut manifest, &handler, &payload)
                                 .await?,
                         );
                         finished = true;
@@ -570,7 +841,7 @@ impl DiskChunkStorage {
                 }
             } else if all_present {
                 stored_upload = Some(
-                    self.merge_parallel_parts(&key, &parts, &handler, &payload)
+                    self.merge_parallel_parts(&key, &parts, &mut manifest, &handler, &payload)
                         .await?,
                 );
                 finished = true;
@@ -587,7 +858,13 @@ impl DiskChunkStorage {
             loop {
                 let done_now = {
                     let _guard = lock.lock().await;
-                    let parts = self.list_parallel_parts(&key, total_chunks).await?;
+                    let mut manifest = match self.read_manifest(&key).await? {
+                        Some(m) if m.completed => return Err(ChunkUploadError::UploadAlreadyCompleted),
+                        Some(m) => m,
+                        None => UploadManifest::new_parallel(total_chunks, handler.declared_total_size()),
+                    };
+
+                    let parts = self.list_parallel_parts(&key).await?;
                     let found_count = u64::try_from(parts.len()).unwrap_or(u64::MAX);
                     let pct = floor_percentage(found_count, total_chunks);
                     handler.set_percentage_done(pct);
@@ -604,7 +881,7 @@ impl DiskChunkStorage {
 
                     if has_contiguous_parts(&parts, total_chunks) {
                         stored_upload = Some(
-                            self.merge_parallel_parts(&key, &parts, &handler, &payload)
+                            self.merge_parallel_parts(&key, &parts, &mut manifest, &handler, &payload)
                                 .await?,
                         );
                         finished = true;
@@ -618,7 +895,24 @@ impl DiskChunkStorage {
                     break;
                 }
                 if start.elapsed() >= self.config.parallel_merge_wait {
-                    let parts = self.list_parallel_parts(&key, total_chunks).await?;
+                    let _guard = lock.lock().await;
+                    let mut manifest = match self.read_manifest(&key).await? {
+                        Some(m) if m.completed => return Err(ChunkUploadError::UploadAlreadyCompleted),
+                        Some(m) => m,
+                        None => UploadManifest::new_parallel(total_chunks, handler.declared_total_size()),
+                    };
+                    let parts = self.list_parallel_parts(&key).await?;
+                    if has_contiguous_parts(&parts, total_chunks) {
+                        stored_upload = Some(
+                            self.merge_parallel_parts(&key, &parts, &mut manifest, &handler, &payload)
+                                .await?,
+                        );
+                        finished = true;
+                        break;
+                    }
+                    // Roll back the final chunk part so Flow.js / Resumable.js `testChunks` GET
+                    // probes do not deadlock retries after a timeout.
+                    let _ = self.disk.delete(&part_path).await;
                     return Err(ChunkUploadError::MissingChunkFiles {
                         expected: total_chunks,
                         found: u64::try_from(parts.len()).unwrap_or(u64::MAX),
@@ -642,6 +936,7 @@ impl DiskChunkStorage {
         &self,
         key: &StorageKey,
         parts: &[(u64, String)],
+        manifest: &mut UploadManifest,
         handler: &DetectedHandler,
         payload: &UploadPayload,
     ) -> Result<StoredUpload, ChunkUploadError> {
@@ -661,8 +956,9 @@ impl DiskChunkStorage {
         }
 
         let merged_path = key.merged_file_path(&self.chunks_root);
-        let upload_dir = key.upload_dir(&self.chunks_root);
+        let temp_merge = key.merge_temp_path(&self.chunks_root, next_disk_nonce());
         self.assert_inside_chunks(&merged_path)?;
+        self.assert_inside_chunks(&temp_merge)?;
 
         if self.config.logging_enabled {
             debug!(
@@ -676,21 +972,48 @@ impl DiskChunkStorage {
         let part_paths: Vec<String> = parts.iter().map(|(_, p)| p.clone()).collect();
         let disk = self.disk.clone();
         let max_total = self.config.quotas.max_total_size;
-        let stream = concat_disk_parts_stream(disk, part_paths, max_total);
+        let written_counter = Arc::new(AtomicU64::new(0));
+        let stream =
+            concat_disk_parts_stream(disk, part_paths.clone(), max_total, Arc::clone(&written_counter));
 
-        self.disk
-            .write_stream(&merged_path, stream)
-            .await
-            .map_err(|err| ChunkUploadError::Storage(format!("failed to write merged chunk file: {err}")))?;
+        if let Err(err) = self.disk.write_stream(&temp_merge, stream).await {
+            let _ = self.disk.delete(&temp_merge).await;
+            return Err(ChunkUploadError::Storage(format!(
+                "failed to write merged chunk file: {err}"
+            )));
+        }
 
-        // Clean up parts directory after atomic install of merged file.
-        let _ = self.disk.delete_directory(&upload_dir).await;
+        let actual_total = written_counter.load(Ordering::Acquire);
+        if let Some(expected_total) = manifest.declared_total_bytes
+            && actual_total != expected_total
+        {
+            let _ = self.disk.delete(&temp_merge).await;
+            return Err(ChunkUploadError::InvalidChunkParameters(format!(
+                "assembled size {actual_total} does not match declared total size {expected_total}"
+            )));
+        }
+
+        if let Err(err) = self.disk.move_to(&temp_merge, &merged_path).await {
+            let _ = self.disk.delete(&temp_merge).await;
+            return Err(ChunkUploadError::Storage(format!(
+                "failed to finalize merged chunk file: {err}"
+            )));
+        }
+
+        manifest.completed = true;
+        manifest.bytes_written = actual_total;
+        self.write_manifest(key, manifest).await?;
+
+        // Delete only the individual merged part files explicitly (never recursive delete_directory).
+        for path in &part_paths {
+            let _ = self.disk.delete(path).await;
+        }
 
         if self.config.logging_enabled {
             info!(
                 handler = %handler.kind(),
                 chunk_files_count = parts.len(),
-                total_bytes = expected_total,
+                total_bytes = actual_total,
                 merged_path = %merged_path,
                 "chunk-upload.parallel.merge-finished"
             );
@@ -699,18 +1022,15 @@ impl DiskChunkStorage {
         Ok(StoredUpload {
             disk: self.disk.clone(),
             disk_name: self.disk_name.clone(),
+            storage_key: key.clone(),
             path: merged_path,
             client_original_name: payload.client_original_name().to_owned(),
             client_mime_type: payload.client_mime_type().map(str::to_owned),
-            size: expected_total,
+            size: actual_total,
         })
     }
 
-    async fn list_parallel_parts(
-        &self,
-        key: &StorageKey,
-        total_chunks: u64,
-    ) -> Result<Vec<(u64, String)>, ChunkUploadError> {
+    async fn list_parallel_parts(&self, key: &StorageKey) -> Result<Vec<(u64, String)>, ChunkUploadError> {
         let upload_dir = key.upload_dir(&self.chunks_root);
         self.assert_inside_chunks(&upload_dir)?;
 
@@ -719,17 +1039,15 @@ impl DiskChunkStorage {
         let mut parts = Vec::new();
 
         while let Some(item) = stream.next().await {
-            let path = match item {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
+            let path = item.map_err(|err| {
+                ChunkUploadError::Storage(format!("failed to list parallel chunk parts: {err}"))
+            })?;
             let file_name = path.rsplit('/').next().unwrap_or("");
             if let Some(stem) = file_name.strip_suffix(&suffix)
                 && !stem.is_empty()
                 && stem.bytes().all(|b| b.is_ascii_digit())
                 && let Ok(idx) = stem.parse::<u64>()
                 && idx >= 1
-                && idx <= total_chunks
             {
                 parts.push((idx, path));
             }
@@ -737,6 +1055,21 @@ impl DiskChunkStorage {
 
         parts.sort_by_key(|(idx, _)| *idx);
         Ok(parts)
+    }
+
+    async fn list_parallel_parts_with_sizes(
+        &self,
+        key: &StorageKey,
+    ) -> Result<Vec<(u64, String, u64)>, ChunkUploadError> {
+        let parts = self.list_parallel_parts(key).await?;
+        let mut out = Vec::with_capacity(parts.len());
+        for (idx, path) in parts {
+            let meta = self.disk.metadata(&path).await.map_err(|err| {
+                ChunkUploadError::Storage(format!("failed to stat parallel part {path}: {err}"))
+            })?;
+            out.push((idx, path, meta.size));
+        }
+        Ok(out)
     }
 
     async fn write_payload_bounded(
@@ -767,24 +1100,21 @@ impl DiskChunkStorage {
                 Ok(len)
             }
             UploadSource::FilePath(path) => {
-                let file = tokio::fs::File::open(path).await.map_err(|err| {
-                    ChunkUploadError::Storage(format!("failed to open chunk upload file: {err}"))
-                })?;
-                let meta = file.metadata().await.map_err(|err| {
-                    ChunkUploadError::Storage(format!("failed to stat chunk upload file: {err}"))
-                })?;
-                if meta.len() > max_bytes {
-                    return Err(ChunkUploadError::ChunkTooLarge {
-                        actual: meta.len(),
-                        max: max_bytes,
-                    });
-                }
-                let expected = meta.len();
-                let stream = bounded_file_stream(file, max_bytes);
+                let file = open_async_regular_nofollow(path).await?;
+                let written = Arc::new(AtomicU64::new(0));
+                let stream = bounded_file_stream(file, max_bytes, Arc::clone(&written));
                 self.disk.write_stream(dest_path, stream).await.map_err(|err| {
-                    ChunkUploadError::Storage(format!("failed to stream chunk to disk: {err}"))
+                    let actual = written.load(Ordering::Acquire);
+                    if actual > max_bytes {
+                        ChunkUploadError::ChunkTooLarge {
+                            actual,
+                            max: max_bytes,
+                        }
+                    } else {
+                        ChunkUploadError::Storage(format!("failed to stream chunk to disk: {err}"))
+                    }
                 })?;
-                Ok(expected)
+                Ok(written.load(Ordering::Acquire))
             }
             other => Err(ChunkUploadError::Storage(format!(
                 "unsupported upload source {other:?}"
@@ -792,53 +1122,83 @@ impl DiskChunkStorage {
         }
     }
 
-    async fn append_payload_atomic(
+    async fn append_payload_to_temp(
         &self,
         staging_path: &str,
+        temp_path: &str,
         payload: &UploadPayload,
-        existing_size: u64,
-        max_total: u64,
-    ) -> Result<u64, ChunkUploadError> {
-        let new_bytes = match payload.source() {
-            UploadSource::Bytes(b) => b.clone(),
-            UploadSource::FilePath(path) => tokio::fs::read(path)
-                .await
-                .map_err(|err| ChunkUploadError::Storage(format!("failed to read uploaded chunk: {err}")))?,
+        max_chunk_bytes: u64,
+        max_total_bytes: u64,
+    ) -> Result<(u64, u64), ChunkUploadError> {
+        let existing_read = self.disk.read_stream(staging_path).await.map_err(|err| {
+            ChunkUploadError::Storage(format!("failed to read existing staging chunk: {err}"))
+        })?;
+
+        let tail_source = match payload.source() {
+            UploadSource::Bytes(b) => {
+                let len = u64::try_from(b.len()).unwrap_or(u64::MAX);
+                if len > max_chunk_bytes {
+                    return Err(ChunkUploadError::ChunkTooLarge {
+                        actual: len,
+                        max: max_chunk_bytes,
+                    });
+                }
+                TailSource::Bytes(Some(Bytes::from(b.clone())))
+            }
+            UploadSource::FilePath(path) => {
+                let file = open_async_regular_nofollow(path).await?;
+                TailSource::File {
+                    file,
+                    buf: vec![0u8; 64 * 1024],
+                }
+            }
             other => {
                 return Err(ChunkUploadError::Storage(format!(
                     "unsupported upload source {other:?}"
                 )));
             }
         };
-        let added = u64::try_from(new_bytes.len()).unwrap_or(u64::MAX);
-        let new_total = existing_size.saturating_add(added);
-        if new_total > max_total {
-            return Err(ChunkUploadError::TotalSizeExceeded {
-                actual: new_total,
-                max: max_total,
-            });
-        }
 
-        let existing_read = self.disk.read_stream(staging_path).await.map_err(|err| {
-            ChunkUploadError::Storage(format!("failed to read existing staging chunk: {err}"))
-        })?;
+        let chunk_written = Arc::new(AtomicU64::new(0));
+        let total_written = Arc::new(AtomicU64::new(0));
 
         let stream = AppendStream {
             existing: Some(existing_read.stream),
-            tail: Some(Bytes::from(new_bytes)),
-            written: 0,
-            max_total,
+            tail: tail_source,
+            chunk_written: Arc::clone(&chunk_written),
+            total_written: Arc::clone(&total_written),
+            max_chunk_bytes,
+            max_total_bytes,
+            failed: false,
         };
 
-        self.disk
-            .write_stream(staging_path, stream)
-            .await
-            .map_err(|err| ChunkUploadError::Storage(format!("failed to append sequential chunk: {err}")))?;
+        self.disk.write_stream(temp_path, stream).await.map_err(|err| {
+            let chunk_bytes = chunk_written.load(Ordering::Acquire);
+            let total_bytes = total_written.load(Ordering::Acquire);
+            if chunk_bytes > max_chunk_bytes {
+                ChunkUploadError::ChunkTooLarge {
+                    actual: chunk_bytes,
+                    max: max_chunk_bytes,
+                }
+            } else if total_bytes > max_total_bytes {
+                ChunkUploadError::TotalSizeExceeded {
+                    actual: total_bytes,
+                    max: max_total_bytes,
+                }
+            } else {
+                ChunkUploadError::Storage(format!("failed to append sequential chunk: {err}"))
+            }
+        })?;
 
-        Ok(new_total)
+        Ok((
+            chunk_written.load(Ordering::Acquire),
+            total_written.load(Ordering::Acquire),
+        ))
     }
 
     /// Lists all `.part` files strictly inside `chunks_root` older than `cutoff`.
+    ///
+    /// Propagates disk listing and metadata errors instead of skipping them.
     ///
     /// PHP equivalent: `ChunkStorage::oldChunkFiles()`.
     ///
@@ -849,21 +1209,30 @@ impl DiskChunkStorage {
         &self,
         cutoff: SystemTime,
     ) -> Result<Vec<DiskChunkFile>, ChunkUploadError> {
+        self.list_stale_with_suffix(&format!(".{CHUNK_EXTENSION}"), cutoff)
+            .await
+    }
+
+    async fn list_stale_with_suffix(
+        &self,
+        suffix: &str,
+        cutoff: SystemTime,
+    ) -> Result<Vec<DiskChunkFile>, ChunkUploadError> {
         let mut stream = self.disk.all_files(&self.chunks_root);
-        let suffix = format!(".{CHUNK_EXTENSION}");
         let prefix = format!("{}/", self.chunks_root);
+        let locks_prefix = format!("{}/{LOCKS_DIR_NAME}/", self.chunks_root);
         let mut stale = Vec::new();
 
         while let Some(item) = stream.next().await {
-            let path = match item {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            if !path.starts_with(&prefix) || !path.ends_with(&suffix) {
+            let path = item.map_err(|err| {
+                ChunkUploadError::Storage(format!("failed to scan chunks directory: {err}"))
+            })?;
+            if !path.starts_with(&prefix) || path.starts_with(&locks_prefix) || !path.ends_with(suffix) {
                 continue;
             }
-            if let Ok(Some(modified)) = self.disk.last_modified(&path).await
-                && modified < cutoff
+            if let Some(modified) = self.disk.last_modified(&path).await.map_err(|err| {
+                ChunkUploadError::Storage(format!("failed to inspect mtime for {path}: {err}"))
+            })? && modified < cutoff
             {
                 stale.push(DiskChunkFile {
                     path,
@@ -876,37 +1245,68 @@ impl DiskChunkStorage {
         Ok(stale)
     }
 
-    /// Deletes all stale `.part` files strictly inside `chunks_root` older than `cutoff`,
-    /// removing newly emptied parent directories up to (never including) `chunks_root`.
+    /// Deletes all stale `.part` files strictly inside `chunks_root` older than `cutoff`.
+    ///
+    /// Each candidate is re-verified (`last_modified < cutoff`) while holding its fixed async
+    /// lock stripe so concurrently refreshed active chunks are never deleted. Does not invoke
+    /// recursive `Disk::delete_directory` because `laravel::storage::Disk` does not expose an
+    /// atomic non-recursive directory remove operation.
     ///
     /// # Errors
     ///
     /// Returns [`ChunkUploadError::UnsafePath`] or [`ChunkUploadError::Storage`].
     pub async fn clear_before(&self, cutoff: SystemTime) -> Result<ClearReport, ChunkUploadError> {
         let stale = self.old_chunk_files_before(cutoff).await?;
-        let mut report = ClearReport {
-            found: stale.len(),
-            deleted: 0,
-            deleted_paths: Vec::new(),
-            failed: Vec::new(),
-        };
+        let mut report = ClearReport::default();
 
         for entry in stale {
+            let stripe = StorageKey::stripe_for_relative_path(&self.chunks_root, &entry.path);
+            let _guard = async_stripe_lock(stripe).lock().await;
+
             if let Err(err) = self.assert_inside_chunks(&entry.path) {
+                report.found += 1;
                 report.failed.push((entry.path, err.to_string()));
                 continue;
             }
+
+            // Re-check modification time under the lock so a concurrently refreshed chunk is
+            // never deleted.
+            match self.disk.last_modified(&entry.path).await {
+                Ok(Some(modified)) if modified < cutoff => {}
+                Ok(_) => continue,
+                Err(err) => {
+                    report.found += 1;
+                    report.failed.push((entry.path, err.to_string()));
+                    continue;
+                }
+            }
+
+            report.found += 1;
             match self.disk.delete(&entry.path).await {
                 Ok(()) => {
                     report.deleted += 1;
-                    report.deleted_paths.push(entry.path.clone());
-                    if let Some((parent, _)) = entry.path.rsplit_once('/') {
-                        let _ = self.delete_empty_directories(parent).await;
-                    }
+                    report.deleted_paths.push(entry.path);
                 }
                 Err(err) => {
                     report.failed.push((entry.path, err.to_string()));
                 }
+            }
+        }
+
+        // Best-effort cleanup of stale internal manifest files without modifying `.part` counts.
+        let stale_manifests = self
+            .list_stale_with_suffix(&format!(".{MANIFEST_EXTENSION}"), cutoff)
+            .await?;
+        for entry in stale_manifests {
+            let stripe = StorageKey::stripe_for_relative_path(&self.chunks_root, &entry.path);
+            let _guard = async_stripe_lock(stripe).lock().await;
+            if self.assert_inside_chunks(&entry.path).is_err() {
+                continue;
+            }
+            if let Ok(Some(modified)) = self.disk.last_modified(&entry.path).await
+                && modified < cutoff
+            {
+                let _ = self.disk.delete(&entry.path).await;
             }
         }
 
@@ -926,44 +1326,20 @@ impl DiskChunkStorage {
         self.clear_before(cutoff).await
     }
 
-    /// Deletes empty subdirectories starting at `directory` up to (never including) `chunks_root`.
+    /// Validates that `directory` is strictly inside `chunks_root`.
     ///
-    /// PHP equivalent: `ChunkStorage::deleteEmptyDirectories()`.
+    /// Because [`laravel::storage::Disk`] exposes only recursive `delete_directory` (not an
+    /// atomic non-recursive `rmdir`), [`DiskChunkStorage`] intentionally leaves empty shard
+    /// directories in place rather than issuing recursive deletions that could race with
+    /// concurrent uploads or remove non-`.part` entries. Use [`laravel_rust_chunk_upload_core::LocalChunkStorage`]
+    /// when local non-recursive empty-directory pruning is required.
     ///
     /// # Errors
     ///
     /// Returns [`ChunkUploadError::UnsafePath`] if `directory` escapes `chunks_root`.
     pub async fn delete_empty_directories(&self, directory: &str) -> Result<(), ChunkUploadError> {
-        let mut current = directory.trim_matches('/').to_owned();
-        let prefix = format!("{}/", self.chunks_root);
-
-        while !current.is_empty() && current != self.chunks_root && current.starts_with(&prefix) {
-            self.assert_inside_chunks(&current)?;
-            if !self.directory_is_empty(&current).await {
-                break;
-            }
-            if self.disk.delete_directory(&current).await.is_err() {
-                break;
-            }
-            match current.rsplit_once('/') {
-                Some((parent, _)) => current = parent.to_owned(),
-                None => break,
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn directory_is_empty(&self, directory: &str) -> bool {
-        let mut files = self.disk.files(directory);
-        if let Some(Ok(_)) = files.next().await {
-            return false;
-        }
-        let mut dirs = self.disk.directories(directory);
-        if let Some(Ok(_)) = dirs.next().await {
-            return false;
-        }
-        true
+        let current = directory.trim_matches('/');
+        self.assert_inside_chunks(current)
     }
 
     fn assert_inside_chunks(&self, relative: &str) -> Result<(), ChunkUploadError> {
@@ -974,7 +1350,10 @@ impl DiskChunkStorage {
                 self.chunks_root
             )));
         }
-        if relative.contains("..") || relative.contains('\\') || relative.contains('\0') {
+        if relative.contains("..")
+            || relative.contains('\\')
+            || relative.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+        {
             return Err(ChunkUploadError::UnsafePath(format!(
                 "unsafe path rejected: {relative:?}"
             )));
@@ -983,13 +1362,59 @@ impl DiskChunkStorage {
     }
 }
 
+fn map_remaining_quota_err(
+    err: ChunkUploadError,
+    existing_size: u64,
+    max_chunk_size: u64,
+    max_total_size: u64,
+) -> ChunkUploadError {
+    match err {
+        ChunkUploadError::ChunkTooLarge { actual, .. } if actual <= max_chunk_size => {
+            ChunkUploadError::TotalSizeExceeded {
+                actual: existing_size.saturating_add(actual),
+                max: max_total_size,
+            }
+        }
+        other => other,
+    }
+}
+
+async fn open_async_regular_nofollow(path: &std::path::Path) -> Result<tokio::fs::File, ChunkUploadError> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).await.map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return ChunkUploadError::UnsafePath("uploaded source file is a symbolic link".to_owned());
+        }
+        ChunkUploadError::Storage(format!("failed to open chunk upload file: {err}"))
+    })?;
+
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|err| ChunkUploadError::Storage(format!("failed to inspect opened upload file: {err}")))?;
+    if !meta.file_type().is_file() {
+        return Err(ChunkUploadError::UnsafePath(
+            "uploaded source path must be a regular file".to_owned(),
+        ));
+    }
+    Ok(file)
+}
+
 fn bounded_file_stream(
     file: tokio::fs::File,
     max_bytes: u64,
+    written_out: Arc<AtomicU64>,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static>> {
     struct FileChunkStream {
         file: tokio::fs::File,
         written: u64,
+        written_out: Arc<AtomicU64>,
         max_bytes: u64,
         buf: Vec<u8>,
         done: bool,
@@ -1019,13 +1444,14 @@ fn bounded_file_stream(
                     let next = this
                         .written
                         .saturating_add(u64::try_from(filled.len()).unwrap_or(u64::MAX));
+                    this.written = next;
+                    this.written_out.store(next, Ordering::Release);
                     if next > this.max_bytes {
                         this.done = true;
                         return Poll::Ready(Some(Err(std::io::Error::other(
                             "chunk payload exceeded max_chunk_size quota",
                         ))));
                     }
-                    this.written = next;
                     Poll::Ready(Some(Ok(Bytes::copy_from_slice(filled))))
                 }
             }
@@ -1035,17 +1461,27 @@ fn bounded_file_stream(
     Box::pin(FileChunkStream {
         file,
         written: 0,
+        written_out,
         max_bytes,
         buf: vec![0u8; 64 * 1024],
         done: false,
     })
 }
 
+enum TailSource {
+    Bytes(Option<Bytes>),
+    File { file: tokio::fs::File, buf: Vec<u8> },
+    Done,
+}
+
 struct AppendStream {
     existing: Option<laravel::storage::ByteStream>,
-    tail: Option<Bytes>,
-    written: u64,
-    max_total: u64,
+    tail: TailSource,
+    chunk_written: Arc<AtomicU64>,
+    total_written: Arc<AtomicU64>,
+    max_chunk_bytes: u64,
+    max_total_bytes: u64,
+    failed: bool,
 }
 
 impl Stream for AppendStream {
@@ -1053,27 +1489,30 @@ impl Stream for AppendStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if this.failed {
+            return Poll::Ready(None);
+        }
+
         if let Some(stream) = this.existing.as_mut() {
             match stream.as_mut().poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(chunk))) => {
-                    let next = this
-                        .written
+                    let next_total = this
+                        .total_written
+                        .load(Ordering::Acquire)
                         .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-                    if next > this.max_total {
-                        this.existing = None;
-                        this.tail = None;
+                    this.total_written.store(next_total, Ordering::Release);
+                    if next_total > this.max_total_bytes {
+                        this.failed = true;
                         return Poll::Ready(Some(Err(laravel::abort_with(
                             413,
                             "upload exceeded max_total_size quota",
                         ))));
                     }
-                    this.written = next;
                     return Poll::Ready(Some(Ok(chunk)));
                 }
                 Poll::Ready(Some(Err(err))) => {
-                    this.existing = None;
-                    this.tail = None;
+                    this.failed = true;
                     return Poll::Ready(Some(Err(err)));
                 }
                 Poll::Ready(None) => {
@@ -1082,21 +1521,62 @@ impl Stream for AppendStream {
             }
         }
 
-        if let Some(tail) = this.tail.take() {
-            let next = this
-                .written
-                .saturating_add(u64::try_from(tail.len()).unwrap_or(u64::MAX));
-            if next > this.max_total {
-                return Poll::Ready(Some(Err(laravel::abort_with(
-                    413,
-                    "upload exceeded max_total_size quota",
-                ))));
+        match &mut this.tail {
+            TailSource::Bytes(opt) => {
+                let Some(tail) = opt.take() else {
+                    this.tail = TailSource::Done;
+                    return Poll::Ready(None);
+                };
+                let added = u64::try_from(tail.len()).unwrap_or(u64::MAX);
+                let next_chunk = this.chunk_written.load(Ordering::Acquire).saturating_add(added);
+                let next_total = this.total_written.load(Ordering::Acquire).saturating_add(added);
+                this.chunk_written.store(next_chunk, Ordering::Release);
+                this.total_written.store(next_total, Ordering::Release);
+                if next_chunk > this.max_chunk_bytes || next_total > this.max_total_bytes {
+                    this.failed = true;
+                    return Poll::Ready(Some(Err(laravel::abort_with(
+                        413,
+                        "upload exceeded configured size quota",
+                    ))));
+                }
+                this.tail = TailSource::Done;
+                Poll::Ready(Some(Ok(tail)))
             }
-            this.written = next;
-            return Poll::Ready(Some(Ok(tail)));
+            TailSource::File { file, buf } => {
+                let mut read_buf = tokio::io::ReadBuf::new(buf);
+                match Pin::new(file).poll_read(cx, &mut read_buf) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Err(err)) => {
+                        this.failed = true;
+                        Poll::Ready(Some(Err(laravel::abort_with(
+                            500,
+                            format!("failed to read chunk upload stream: {err}"),
+                        ))))
+                    }
+                    Poll::Ready(Ok(())) => {
+                        let filled = read_buf.filled();
+                        if filled.is_empty() {
+                            this.tail = TailSource::Done;
+                            return Poll::Ready(None);
+                        }
+                        let added = u64::try_from(filled.len()).unwrap_or(u64::MAX);
+                        let next_chunk = this.chunk_written.load(Ordering::Acquire).saturating_add(added);
+                        let next_total = this.total_written.load(Ordering::Acquire).saturating_add(added);
+                        this.chunk_written.store(next_chunk, Ordering::Release);
+                        this.total_written.store(next_total, Ordering::Release);
+                        if next_chunk > this.max_chunk_bytes || next_total > this.max_total_bytes {
+                            this.failed = true;
+                            return Poll::Ready(Some(Err(laravel::abort_with(
+                                413,
+                                "upload exceeded configured size quota",
+                            ))));
+                        }
+                        Poll::Ready(Some(Ok(Bytes::copy_from_slice(filled))))
+                    }
+                }
+            }
+            TailSource::Done => Poll::Ready(None),
         }
-
-        Poll::Ready(None)
     }
 }
 
@@ -1104,9 +1584,8 @@ fn concat_disk_parts_stream(
     disk: Disk,
     part_paths: Vec<String>,
     max_total: u64,
+    written_out: Arc<AtomicU64>,
 ) -> Pin<Box<dyn Stream<Item = Result<Bytes, laravel::Error>> + Send + 'static>> {
-    // Use an async channel producer on the current runtime? No: build a pure poll-based stream
-    // with zero spawned tasks so cancellation is clean and no extra task context is required!
     type OpenFuture =
         Pin<Box<dyn std::future::Future<Output = laravel::Result<laravel::storage::ReadFile>> + Send>>;
 
@@ -1116,6 +1595,7 @@ fn concat_disk_parts_stream(
         opening: Option<OpenFuture>,
         current: Option<laravel::storage::ByteStream>,
         written: u64,
+        written_out: Arc<AtomicU64>,
         max_total: u64,
         failed: bool,
     }
@@ -1137,6 +1617,8 @@ fn concat_disk_parts_stream(
                             let next = this
                                 .written
                                 .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                            this.written = next;
+                            this.written_out.store(next, Ordering::Release);
                             if next > this.max_total {
                                 this.failed = true;
                                 return Poll::Ready(Some(Err(laravel::abort_with(
@@ -1144,7 +1626,6 @@ fn concat_disk_parts_stream(
                                     "merged upload exceeded max_total_size quota",
                                 ))));
                             }
-                            this.written = next;
                             return Poll::Ready(Some(Ok(bytes)));
                         }
                         Poll::Ready(Some(Err(err))) => {
@@ -1188,6 +1669,7 @@ fn concat_disk_parts_stream(
         opening: None,
         current: None,
         written: 0,
+        written_out,
         max_total,
         failed: false,
     })

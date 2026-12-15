@@ -153,7 +153,7 @@ pub enum HandlerKind {
 }
 
 impl HandlerKind {
-    /// Returns the short handler ID prefix used in chunk identity derivation.
+    /// Returns the short handler ID prefix matching upstream PHP (`AbstractHandler::createChunkFileName`).
     #[must_use]
     pub fn handler_id(&self) -> &str {
         match self {
@@ -164,6 +164,24 @@ impl HandlerKind {
             Self::DropZone => "dz",
             Self::Single => "single",
             Self::Custom(name) => name.as_str(),
+        }
+    }
+
+    /// Returns a distinct canonical handler tag used in [`StorageKey`] derivation so handlers that
+    /// share the upstream `"cnr"` prefix (`ChunksInRequest`, `ChunksInRequestSimple`,
+    /// `NgFileUpload`) never collide on storage keys.
+    #[must_use]
+    pub fn storage_key_tag(&self) -> String {
+        match self {
+            Self::ContentRange => "cr".to_owned(),
+            Self::ChunksInRequest => "cnr:plupload".to_owned(),
+            Self::ChunksInRequestSimple => "cnr:simple".to_owned(),
+            Self::NgFileUpload => "cnr:ng".to_owned(),
+            Self::FlowJs => "fjs".to_owned(),
+            Self::ResumableJs => "rjs".to_owned(),
+            Self::DropZone => "dz".to_owned(),
+            Self::Single => "single".to_owned(),
+            Self::Custom(name) => format!("custom:{name}"),
         }
     }
 
@@ -227,61 +245,23 @@ pub enum SaveMode {
 }
 
 /// Parsed and validated RFC 7233 `Content-Range` byte range (`bytes start-end/total`).
+///
+/// Invariant enforced at construction: `bytes_total > 0` and `bytes_start <= bytes_end < bytes_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContentRange {
-    /// Inclusive first byte offset (`0`-based).
-    pub bytes_start: u64,
-    /// Inclusive last byte offset (`bytes_start <= bytes_end < bytes_total`).
-    pub bytes_end: u64,
-    /// Total file size in bytes (`> 0`).
-    pub bytes_total: u64,
+    bytes_start: u64,
+    bytes_end: u64,
+    bytes_total: u64,
 }
 
 impl ContentRange {
-    /// Parses a `Content-Range` header strictly according to RFC 7233 `bytes <start>-<end>/<total>`.
-    ///
-    /// Returns:
-    /// - `Ok(None)` when the header is empty or does not have the `bytes <digits>-<digits>/<digits>`
-    ///   shape (matching PHP's fallback behavior for non-range headers like `"bytes ss-ss"`).
-    /// - `Err(ChunkUploadError::ContentRangeTooLarge)` when any number overflows `u64` (matching
-    ///   PHP's `ContentRangeValueToLargeException`).
-    /// - `Err(ChunkUploadError::InvalidContentRange(_))` when `bytes_total == 0`,
-    ///   `bytes_start > bytes_end`, or `bytes_end >= bytes_total`.
+    /// Constructs a validated [`ContentRange`], enforcing `bytes_total > 0` and
+    /// `bytes_start <= bytes_end < bytes_total`.
     ///
     /// # Errors
     ///
-    /// Returns [`ChunkUploadError::ContentRangeTooLarge`] on integer overflow or
-    /// [`ChunkUploadError::InvalidContentRange`] on invalid or out-of-range byte bounds.
-    pub fn parse(header: &str) -> Result<Option<Self>, ChunkUploadError> {
-        let trimmed = header.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-
-        let Some(rest) = trimmed.strip_prefix("bytes ") else {
-            return Ok(None);
-        };
-        let Some((range_part, total_str)) = rest.split_once('/') else {
-            return Ok(None);
-        };
-        let Some((start_str, end_str)) = range_part.split_once('-') else {
-            return Ok(None);
-        };
-
-        if !is_ascii_digits(start_str) || !is_ascii_digits(end_str) || !is_ascii_digits(total_str) {
-            return Ok(None);
-        }
-
-        let bytes_start: u64 = start_str
-            .parse()
-            .map_err(|_| ChunkUploadError::ContentRangeTooLarge)?;
-        let bytes_end: u64 = end_str
-            .parse()
-            .map_err(|_| ChunkUploadError::ContentRangeTooLarge)?;
-        let bytes_total: u64 = total_str
-            .parse()
-            .map_err(|_| ChunkUploadError::ContentRangeTooLarge)?;
-
+    /// Returns [`ChunkUploadError::InvalidContentRange`] if bounds are invalid.
+    pub fn new(bytes_start: u64, bytes_end: u64, bytes_total: u64) -> Result<Self, ChunkUploadError> {
         if bytes_total == 0 {
             return Err(ChunkUploadError::InvalidContentRange(
                 "total size in Content-Range must be greater than zero".to_owned(),
@@ -298,11 +278,83 @@ impl ContentRange {
             )));
         }
 
-        Ok(Some(Self {
+        Ok(Self {
             bytes_start,
             bytes_end,
             bytes_total,
-        }))
+        })
+    }
+
+    /// Parses a present `Content-Range` header strictly according to RFC 7233
+    /// `bytes <start>-<end>/<total>`.
+    ///
+    /// Rejects empty headers, non-`bytes` units, unsatisfied ranges (`bytes */total`),
+    /// trailing characters, non-digit tokens, integer overflow, zero totals, inverted bounds,
+    /// and `bytes_end >= bytes_total`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChunkUploadError::ContentRangeTooLarge`] on integer overflow or
+    /// [`ChunkUploadError::InvalidContentRange`] on malformed syntax or out-of-range byte bounds.
+    pub fn parse(header: &str) -> Result<Self, ChunkUploadError> {
+        let trimmed = header.trim();
+        if trimmed.is_empty() {
+            return Err(ChunkUploadError::InvalidContentRange(
+                "Content-Range header must not be empty".to_owned(),
+            ));
+        }
+
+        let Some(rest) = trimmed.strip_prefix("bytes ") else {
+            return Err(ChunkUploadError::InvalidContentRange(
+                "Content-Range header must use 'bytes <start>-<end>/<total>' syntax".to_owned(),
+            ));
+        };
+        let Some((range_part, total_str)) = rest.split_once('/') else {
+            return Err(ChunkUploadError::InvalidContentRange(
+                "Content-Range header is missing '/<total>'".to_owned(),
+            ));
+        };
+        let Some((start_str, end_str)) = range_part.split_once('-') else {
+            return Err(ChunkUploadError::InvalidContentRange(
+                "Content-Range header is missing '<start>-<end>' byte range".to_owned(),
+            ));
+        };
+
+        if !is_ascii_digits(start_str) || !is_ascii_digits(end_str) || !is_ascii_digits(total_str) {
+            return Err(ChunkUploadError::InvalidContentRange(
+                "Content-Range bounds and total must be unsigned ASCII integers".to_owned(),
+            ));
+        }
+
+        let bytes_start: u64 = start_str
+            .parse()
+            .map_err(|_| ChunkUploadError::ContentRangeTooLarge)?;
+        let bytes_end: u64 = end_str
+            .parse()
+            .map_err(|_| ChunkUploadError::ContentRangeTooLarge)?;
+        let bytes_total: u64 = total_str
+            .parse()
+            .map_err(|_| ChunkUploadError::ContentRangeTooLarge)?;
+
+        Self::new(bytes_start, bytes_end, bytes_total)
+    }
+
+    /// Returns the inclusive first byte offset (`0`-based).
+    #[must_use]
+    pub const fn bytes_start(&self) -> u64 {
+        self.bytes_start
+    }
+
+    /// Returns the inclusive last byte offset (`bytes_start <= bytes_end < bytes_total`).
+    #[must_use]
+    pub const fn bytes_end(&self) -> u64 {
+        self.bytes_end
+    }
+
+    /// Returns the total file size in bytes (`> 0`).
+    #[must_use]
+    pub const fn bytes_total(&self) -> u64 {
+        self.bytes_total
     }
 
     /// Returns the expected inclusive byte length of this chunk (`bytes_end - bytes_start + 1`).
@@ -786,8 +838,11 @@ impl HandlerFactory {
 pub fn builtin_can_be_used(kind: &HandlerKind, request: &ChunkRequest) -> Result<bool, ChunkUploadError> {
     match kind {
         HandlerKind::ContentRange => {
-            let header = request.header(CONTENT_RANGE_HEADER).unwrap_or("");
-            Ok(ContentRange::parse(header)?.is_some())
+            let Some(header) = request.header(CONTENT_RANGE_HEADER) else {
+                return Ok(false);
+            };
+            let _ = ContentRange::parse(header)?;
+            Ok(true)
         }
         HandlerKind::ChunksInRequest => {
             Ok(request.has_param(PLUPLOAD_CHUNK_KEY) && request.has_param(PLUPLOAD_CHUNKS_KEY))
@@ -839,20 +894,28 @@ pub fn build_builtin(
             storage_key: None,
         }),
         HandlerKind::ContentRange => {
-            let header = request.header(CONTENT_RANGE_HEADER).unwrap_or("");
-            let parsed = ContentRange::parse(header)?;
+            let parsed = match request.header(CONTENT_RANGE_HEADER) {
+                Some(header) => Some(ContentRange::parse(header)?),
+                None => None,
+            };
             let (is_first, is_last, is_chunked, pct, total_str, declared_total) = match parsed {
                 Some(r) => (
                     r.is_first_chunk(),
                     r.is_last_chunk(),
                     true,
                     r.percentage_done(),
-                    r.bytes_total.to_string(),
-                    Some(r.bytes_total),
+                    r.bytes_total().to_string(),
+                    Some(r.bytes_total()),
                 ),
                 None => (true, true, false, 0, "0".to_owned(), None),
             };
-            let key = StorageKey::derive(kind.handler_id(), filename, &scope, Some(&total_str), config)?;
+            let key = StorageKey::derive(
+                &kind.storage_key_tag(),
+                filename,
+                &scope,
+                Some(&total_str),
+                config,
+            )?;
             Ok(DetectedHandler {
                 kind: HandlerKind::ContentRange,
                 save_mode: SaveMode::Sequential,
@@ -876,7 +939,13 @@ pub fn build_builtin(
                 .ok_or_else(|| ChunkUploadError::InvalidChunkParameters("chunk index overflow".to_owned()))?;
             let total = parse_optional_u64(request.param(PLUPLOAD_CHUNKS_KEY), 0)?;
             let total_str = total.to_string();
-            let key = StorageKey::derive(kind.handler_id(), filename, &scope, Some(&total_str), config)?;
+            let key = StorageKey::derive(
+                &kind.storage_key_tag(),
+                filename,
+                &scope,
+                Some(&total_str),
+                config,
+            )?;
             Ok(DetectedHandler {
                 kind: HandlerKind::ChunksInRequest,
                 save_mode: SaveMode::Sequential,
@@ -897,7 +966,13 @@ pub fn build_builtin(
             let current = parse_optional_u64(request.param(SIMPLE_CHUNK_KEY), 0)?;
             let total = parse_optional_u64(request.param(SIMPLE_TOTAL_CHUNKS_KEY), 0)?;
             let total_str = total.to_string();
-            let key = StorageKey::derive(kind.handler_id(), filename, &scope, Some(&total_str), config)?;
+            let key = StorageKey::derive(
+                &kind.storage_key_tag(),
+                filename,
+                &scope,
+                Some(&total_str),
+                config,
+            )?;
             Ok(DetectedHandler {
                 kind: HandlerKind::ChunksInRequestSimple,
                 save_mode: SaveMode::Sequential,
@@ -923,7 +998,7 @@ pub fn build_builtin(
             let uuid = request.param(DROPZONE_UUID_KEY);
             let declared_total = parse_declared_opt_u64(request.param(DROPZONE_TOTAL_FILE_SIZE_KEY))?;
             let declared_chunk = parse_declared_opt_u64(request.param(DROPZONE_CHUNK_SIZE_KEY))?;
-            let key = StorageKey::derive(kind.handler_id(), filename, &scope, uuid, config)?;
+            let key = StorageKey::derive(&kind.storage_key_tag(), filename, &scope, uuid, config)?;
             Ok(DetectedHandler {
                 kind: HandlerKind::DropZone,
                 save_mode: SaveMode::Parallel,
@@ -952,7 +1027,7 @@ pub fn build_builtin(
             let uuid = request.param(RESUMABLE_IDENTIFIER_KEY);
             let declared_total = parse_declared_opt_u64(request.param("resumableTotalSize"))?;
             let declared_chunk = parse_declared_opt_u64(request.param("resumableCurrentChunkSize"))?;
-            let key = StorageKey::derive(kind.handler_id(), filename, &scope, uuid, config)?;
+            let key = StorageKey::derive(&kind.storage_key_tag(), filename, &scope, uuid, config)?;
             let (is_first, is_last, is_chunked) = match (current, total) {
                 (Some(c), Some(t)) => (c == 1, t > 0 && c == t, t > 1),
                 _ => (false, false, false),
@@ -985,7 +1060,7 @@ pub fn build_builtin(
             let uuid = request.param(FLOW_IDENTIFIER_KEY);
             let declared_total = parse_declared_opt_u64(request.param("flowTotalSize"))?;
             let declared_chunk = parse_declared_opt_u64(request.param("flowCurrentChunkSize"))?;
-            let key = StorageKey::derive(kind.handler_id(), filename, &scope, uuid, config)?;
+            let key = StorageKey::derive(&kind.storage_key_tag(), filename, &scope, uuid, config)?;
             let (is_first, is_last, is_chunked) = match (current, total) {
                 (Some(c), Some(t)) => (c == 1, t > 0 && c == t, t > 1),
                 _ => (false, false, false),
@@ -1028,7 +1103,13 @@ pub fn build_builtin(
                 total_size.div_ceil(chunk_size)
             };
             let total_str = total_chunks.to_string();
-            let key = StorageKey::derive(kind.handler_id(), filename, &scope, Some(&total_str), config)?;
+            let key = StorageKey::derive(
+                &kind.storage_key_tag(),
+                filename,
+                &scope,
+                Some(&total_str),
+                config,
+            )?;
 
             Ok(DetectedHandler {
                 kind: HandlerKind::NgFileUpload,

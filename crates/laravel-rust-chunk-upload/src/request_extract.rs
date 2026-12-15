@@ -5,7 +5,54 @@ use std::sync::{Arc, Mutex};
 
 use laravel::http::{Request, UploadedFile};
 use laravel::validation::{Field, InputValue, Rule, RuleError, Validate, ValidatesRequest, ValidationRule};
-use laravel_rust_chunk_upload_core::{ChunkRequest, ChunkUploadError, UploadPayload};
+use laravel_rust_chunk_upload_core::{
+    ChunkRequest, ChunkUploadError, DROPZONE_BYTE_OFFSET_KEY, DROPZONE_CHUNK_INDEX_KEY,
+    DROPZONE_CHUNK_SIZE_KEY, DROPZONE_TOTAL_CHUNKS_KEY, DROPZONE_TOTAL_FILE_SIZE_KEY, DROPZONE_UUID_KEY,
+    FLOW_CHUNK_NUMBER_KEY, FLOW_IDENTIFIER_KEY, FLOW_TOTAL_CHUNKS_KEY, NG_CHUNK_NUMBER_KEY,
+    NG_CHUNK_SIZE_KEY, NG_CURRENT_CHUNK_SIZE_KEY, NG_TOTAL_SIZE_KEY, PLUPLOAD_CHUNK_KEY, PLUPLOAD_CHUNKS_KEY,
+    RESUMABLE_CHUNK_NUMBER_KEY, RESUMABLE_IDENTIFIER_KEY, RESUMABLE_TOTAL_CHUNKS_KEY, SIMPLE_CHUNK_KEY,
+    SIMPLE_TOTAL_CHUNKS_KEY, UploadPayload, parse_query_pairs,
+};
+
+/// Maximum number of scalar request parameters captured from body/query metadata.
+const MAX_CAPTURED_PARAMS: usize = 64;
+
+/// Maximum byte length of any single captured scalar parameter value before rejecting or skipping.
+const MAX_CAPTURED_VALUE_BYTES: usize = 4096;
+
+/// Known chunk-upload parameter keys (always captured with priority and validated for length).
+const KNOWN_CHUNK_KEYS: &[&str] = &[
+    PLUPLOAD_CHUNK_KEY,
+    PLUPLOAD_CHUNKS_KEY,
+    SIMPLE_CHUNK_KEY,
+    SIMPLE_TOTAL_CHUNKS_KEY,
+    DROPZONE_UUID_KEY,
+    DROPZONE_CHUNK_INDEX_KEY,
+    DROPZONE_TOTAL_FILE_SIZE_KEY,
+    DROPZONE_CHUNK_SIZE_KEY,
+    DROPZONE_TOTAL_CHUNKS_KEY,
+    DROPZONE_BYTE_OFFSET_KEY,
+    RESUMABLE_IDENTIFIER_KEY,
+    RESUMABLE_CHUNK_NUMBER_KEY,
+    RESUMABLE_TOTAL_CHUNKS_KEY,
+    "resumableTotalSize",
+    "resumableCurrentChunkSize",
+    "resumableFilename",
+    FLOW_IDENTIFIER_KEY,
+    FLOW_CHUNK_NUMBER_KEY,
+    FLOW_TOTAL_CHUNKS_KEY,
+    "flowTotalSize",
+    "flowCurrentChunkSize",
+    "flowFilename",
+    NG_CHUNK_NUMBER_KEY,
+    NG_TOTAL_SIZE_KEY,
+    NG_CHUNK_SIZE_KEY,
+    NG_CURRENT_CHUNK_SIZE_KEY,
+];
+
+fn is_known_chunk_key(key: &str) -> bool {
+    KNOWN_CHUNK_KEYS.contains(&key)
+}
 
 /// Snapshot of scalar parameters and uploaded files extracted from a [`laravel::http::Request`].
 #[derive(Debug, Clone)]
@@ -14,13 +61,27 @@ pub(crate) struct ExtractedRequest {
     pub files: Vec<(String, UploadedFile)>,
 }
 
-/// Extracts all chunk headers, query/body parameters, IP, active session ID, and uploaded files
-/// from `request`.
-pub(crate) async fn extract_request(request: &Request) -> Result<ExtractedRequest, ChunkUploadError> {
+/// Extracts bounded chunk headers, query/body parameters, IP, active session ID, and uploaded
+/// files from `request`.
+///
+/// Propagates request/multipart extraction failures instead of falling back to partial metadata.
+pub(crate) async fn extract_request(
+    request: &Request,
+    max_identifier_bytes: usize,
+) -> Result<ExtractedRequest, ChunkUploadError> {
     let mut chunk_request = ChunkRequest::new().with_remote_addr(request.ip().to_string());
 
-    if let Some(content_range) = request.header("content-range") {
-        chunk_request.insert_header("content-range", content_range);
+    let mut content_range_values = request.headers().get_all("content-range").iter();
+    if let Some(first) = content_range_values.next() {
+        if content_range_values.next().is_some() {
+            return Err(ChunkUploadError::InvalidContentRange(
+                "duplicate Content-Range header".to_owned(),
+            ));
+        }
+        let header_str = first.to_str().map_err(|_| {
+            ChunkUploadError::InvalidContentRange("Content-Range header is not valid UTF-8".to_owned())
+        })?;
+        chunk_request.insert_header("content-range", header_str);
     }
     if let Some(user_agent) = request.header("user-agent") {
         chunk_request.insert_header("user-agent", user_agent);
@@ -29,32 +90,60 @@ pub(crate) async fn extract_request(request: &Request) -> Result<ExtractedReques
         chunk_request = chunk_request.with_session_id(session.id());
     }
 
+    let value_cap = max_identifier_bytes.max(MAX_CAPTURED_VALUE_BYTES);
+    let mut captured_count = 0usize;
+
     // Parse query parameters from URI (for Resumable.js / Flow.js GET probes and query-string params).
     if let Some(query) = request.uri().query() {
         for (k, v) in parse_query_pairs(query) {
-            chunk_request.insert_param(k, v);
+            record_param(
+                &mut chunk_request,
+                k,
+                v,
+                &mut captured_count,
+                max_identifier_bytes,
+                value_cap,
+            )?;
         }
     }
 
-    // Capture full input tree (multipart fields, body params, and UploadedFile entries) through a
-    // read-only validation probe that always succeeds.
+    // Capture bounded input tree (multipart fields, body params, and UploadedFile entries) through
+    // a read-only validation probe whose rule always succeeds so any returned error reflects a
+    // real request-parsing failure.
     let captured_params: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let captured_files: Arc<Mutex<Vec<(String, UploadedFile)>>> = Arc::new(Mutex::new(Vec::new()));
+    let capture_error: Arc<Mutex<Option<ChunkUploadError>>> = Arc::new(Mutex::new(None));
 
     let probe_rule = InputCaptureRule {
         params: Arc::clone(&captured_params),
         files: Arc::clone(&captured_files),
+        error: Arc::clone(&capture_error),
+        max_identifier_bytes,
+        value_cap,
     };
 
-    // Execute the capture rule via `Request::validate` using a zero-field struct.
-    // The capture rule attaches to a synthetic field path so `field.input` gives us the full
-    // root `InputObject` containing both scalar fields and `InputValue::File` entries.
-    let _ = run_capture(request, probe_rule).await;
+    run_capture(request, probe_rule).await?;
 
-    if let Ok(params) = captured_params.lock() {
-        for (k, v) in params.iter() {
-            chunk_request.insert_param(k.clone(), v.clone());
-        }
+    if let Some(err) = match capture_error.lock() {
+        Ok(mut g) => g.take(),
+        Err(p) => p.into_inner().take(),
+    } {
+        return Err(err);
+    }
+
+    let params = match captured_params.lock() {
+        Ok(g) => g.clone(),
+        Err(p) => p.into_inner().clone(),
+    };
+    for (k, v) in params {
+        record_param(
+            &mut chunk_request,
+            k,
+            v,
+            &mut captured_count,
+            max_identifier_bytes,
+            value_cap,
+        )?;
     }
 
     let files = match captured_files.lock() {
@@ -63,6 +152,46 @@ pub(crate) async fn extract_request(request: &Request) -> Result<ExtractedReques
     };
 
     Ok(ExtractedRequest { chunk_request, files })
+}
+
+fn record_param(
+    chunk_request: &mut ChunkRequest,
+    key: String,
+    value: String,
+    captured_count: &mut usize,
+    max_identifier_bytes: usize,
+    value_cap: usize,
+) -> Result<(), ChunkUploadError> {
+    let known = is_known_chunk_key(&key);
+    if is_identifier_key(&key) && value.len() > max_identifier_bytes {
+        return Err(ChunkUploadError::IdentifierTooLong {
+            actual: value.len(),
+            max: max_identifier_bytes,
+        });
+    }
+    if value.len() > value_cap {
+        if known {
+            return Err(ChunkUploadError::InvalidChunkParameters(format!(
+                "parameter {key:?} exceeds maximum allowed length"
+            )));
+        }
+        return Ok(());
+    }
+    if !known && *captured_count >= MAX_CAPTURED_PARAMS {
+        return Ok(());
+    }
+    if !chunk_request.has_param(&key) {
+        *captured_count += 1;
+    }
+    chunk_request.insert_param(key, value);
+    Ok(())
+}
+
+fn is_identifier_key(key: &str) -> bool {
+    matches!(
+        key,
+        DROPZONE_UUID_KEY | RESUMABLE_IDENTIFIER_KEY | FLOW_IDENTIFIER_KEY
+    )
 }
 
 /// Converts a framework [`UploadedFile`] into a core [`UploadPayload`].
@@ -84,6 +213,9 @@ struct EmptyCaptureForm {}
 struct InputCaptureRule {
     params: Arc<Mutex<BTreeMap<String, String>>>,
     files: Arc<Mutex<Vec<(String, UploadedFile)>>>,
+    error: Arc<Mutex<Option<ChunkUploadError>>>,
+    max_identifier_bytes: usize,
+    value_cap: usize,
 }
 
 impl ValidationRule for InputCaptureRule {
@@ -107,13 +239,43 @@ impl ValidationRule for InputCaptureRule {
                     files.push((key.clone(), file.clone()));
                 }
                 InputValue::String(s) => {
-                    params.insert(key.clone(), s.clone());
+                    if is_identifier_key(key) && s.len() > self.max_identifier_bytes {
+                        let mut err_slot = match self.error.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        *err_slot = Some(ChunkUploadError::IdentifierTooLong {
+                            actual: s.len(),
+                            max: self.max_identifier_bytes,
+                        });
+                        return Ok(());
+                    }
+                    if s.len() > self.value_cap {
+                        if is_known_chunk_key(key) {
+                            let mut err_slot = match self.error.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            *err_slot = Some(ChunkUploadError::InvalidChunkParameters(format!(
+                                "parameter {key:?} exceeds maximum allowed length"
+                            )));
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    if is_known_chunk_key(key) || params.len() < MAX_CAPTURED_PARAMS {
+                        params.insert(key.clone(), s.clone());
+                    }
                 }
                 InputValue::Number(n) => {
-                    params.insert(key.clone(), n.as_str().to_owned());
+                    if is_known_chunk_key(key) || params.len() < MAX_CAPTURED_PARAMS {
+                        params.insert(key.clone(), n.as_str().to_owned());
+                    }
                 }
                 InputValue::Bool(b) => {
-                    params.insert(key.clone(), if *b { "1".to_owned() } else { "0".to_owned() });
+                    if is_known_chunk_key(key) || params.len() < MAX_CAPTURED_PARAMS {
+                        params.insert(key.clone(), if *b { "1".to_owned() } else { "0".to_owned() });
+                    }
                 }
                 InputValue::Array(items) => {
                     for item in items {
@@ -160,64 +322,12 @@ impl ValidatesRequest for EmptyCaptureForm {
     }
 }
 
-async fn run_capture(request: &Request, rule: InputCaptureRule) {
+async fn run_capture(request: &Request, rule: InputCaptureRule) -> Result<(), ChunkUploadError> {
     ACTIVE_CAPTURE
         .scope(std::sync::Mutex::new(Some(rule)), async {
-            let _ = request.validate::<EmptyCaptureForm>().await;
+            request.validate::<EmptyCaptureForm>().await
         })
-        .await;
-}
-
-fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for pair in query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (raw_k, raw_v) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
-        let k = percent_decode(raw_k);
-        let v = percent_decode(raw_v);
-        out.push((k, v));
-    }
-    out
-}
-
-fn percent_decode(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+        .await
+        .map(|_| ())
+        .map_err(|err| ChunkUploadError::UploadFailed(format!("failed to parse upload request: {err}")))
 }

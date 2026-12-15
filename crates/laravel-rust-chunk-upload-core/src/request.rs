@@ -1,7 +1,7 @@
 //! Framework-free request and upload payload types.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -304,18 +304,7 @@ impl UploadPayload {
                 Ok(len)
             }
             UploadSource::FilePath(path) => {
-                let meta = fs::symlink_metadata(path).map_err(|err| {
-                    ChunkUploadError::Storage(format!("failed to inspect chunk input: {err}"))
-                })?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(ChunkUploadError::UnsafePath(
-                        "chunk input path must be a regular file".to_owned(),
-                    ));
-                }
-
-                let mut file = fs::File::open(path).map_err(|err| {
-                    ChunkUploadError::Storage(format!("failed to open chunk input stream: {err}"))
-                })?;
+                let mut file = open_regular_file_nofollow(path)?;
                 let mut buf = [0u8; 64 * 1024];
                 let mut copied: u64 = 0;
 
@@ -375,4 +364,95 @@ const fn is_unicode_format(c: char) -> bool {
             | '\u{2060}'..='\u{206F}'
             | '\u{FEFF}'
     )
+}
+
+/// Parses an `application/x-www-form-urlencoded` query string into decoded `(key, value)` pairs.
+///
+/// Treats `+` as a space and decodes valid `%XX` escapes lossily into UTF-8.
+#[must_use]
+pub fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        out.push((percent_decode(raw_k), percent_decode(raw_v)));
+    }
+    out
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn open_regular_file_nofollow(path: &Path) -> Result<fs::File, ChunkUploadError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| ChunkUploadError::Storage(format!("failed to inspect chunk input: {err}")))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ChunkUploadError::UnsafePath(
+            "chunk input path must be a regular file".to_owned(),
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return ChunkUploadError::UnsafePath("chunk input path is a symbolic link".to_owned());
+        }
+        ChunkUploadError::Storage(format!("failed to open chunk input stream: {err}"))
+    })?;
+
+    let fd_meta = file
+        .metadata()
+        .map_err(|err| ChunkUploadError::Storage(format!("failed to inspect opened chunk input: {err}")))?;
+    if !fd_meta.file_type().is_file() {
+        return Err(ChunkUploadError::UnsafePath(
+            "chunk input path must be a regular file".to_owned(),
+        ));
+    }
+    Ok(file)
 }

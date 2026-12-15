@@ -24,6 +24,7 @@ use laravel_rust_chunk_upload::{
     ChunkUploadServiceProvider, DiskChunkStorage, DiskReceiveOutcome, HandlerFactory,
     LaravelFileReceiver, progress_json_response,
 };
+use tracing::error;
 
 async fn upload_chunk(
     storage: Inject<DiskChunkStorage>,
@@ -37,21 +38,29 @@ async fn upload_chunk(
         (*factory).clone(),
     )
     .await
-    .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+    .map_err(|err| {
+        error!(error = %err, "chunk upload receiver failed");
+        laravel::abort_with(err.http_status_code(), err.public_message())
+    })?;
 
     let saved = receiver
         .receive()
         .await
         .and_then(DiskReceiveOutcome::into_saved)
-        .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+        .map_err(|err| {
+            error!(error = %err, "chunk upload save failed");
+            laravel::abort_with(err.http_status_code(), err.public_message())
+        })?;
 
     if let Some(file) = saved.file() {
-        let dest = format!("uploads/{}", file.safe_client_name());
-        file.move_to(&dest)
-            .await
-            .map_err(|err| laravel::abort_with(500, err.to_string()))?;
+        let dest = format!("uploads/{}.bin", file.storage_key().as_hex());
+        file.move_to(&dest).await.map_err(|err| {
+            error!(error = %err, "failed to move assembled upload");
+            laravel::abort_with(err.http_status_code(), err.public_message())
+        })?;
         return Ok(Json(serde_json::json!({
             "path": dest,
+            "display_name": file.safe_client_name(),
             "size": file.size(),
         }))
         .into_response());
@@ -91,9 +100,10 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 
 ## Differences from PHP
 
-- **Chunk file naming (`naming.chunk_file_name`):** Storage keys are derived from a lowercase SHA-256 hex digest of the upload identity `(handler_id, original_name, scope, identifier)` rather than embedding client-supplied strings into filenames. Session-vs-browser scoping and session fallback semantics match PHP.
+- **Chunk file naming (`naming.chunk_file_name`):** Storage keys are derived from a lowercase SHA-256 hex digest of the upload identity `(concrete_handler_tag, original_name, scope, identifier)` rather than embedding client-supplied strings into filenames. Session, browser, combined session+browser, and session-to-browser fallback semantics match PHP.
 - **Directory sharding (`storage.directory_sharding`):** Upload directories and merged `.part` paths shard the 64-character SHA-256 hex digest into `4/32/28` lowercase hex segments so client input can never inject traversal segments or invalid path characters.
 - **Configuration publishing (`provider.publish_config`):** Laravel for Rust reads typed `ChunkUploadConfig` sections from `CHUNK_UPLOAD_*` environment variables and application code instead of publishing a PHP config file via `vendor:publish`.
+- **Receiver construction, cleanup timestamps, and strict `Content-Range`:** `ChunkUploadServiceProvider` registers `ChunkUploadConfig`, `HandlerFactory`, `DiskChunkStorage`, `ClearChunksCommand`, and the scheduler task while handlers construct `LaravelFileReceiver` explicitly per request; `clear.timestamp` accepts explicit past relative offsets (such as `"-3 HOURS"` or `"-1 day 2 hours"`) and rejects calendar strings or non-past values; present malformed or duplicate `Content-Range` headers return HTTP `400` rather than falling back to single-file upload; and `DiskChunkStorage` deletes individual stale files without issuing recursive `delete_directory`.
 
 ## Installation and configuration
 
@@ -109,7 +119,7 @@ Register `ChunkUploadServiceProvider` and configure settings via `CHUNK_UPLOAD_*
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-20 tests · 79 PHP fixtures · 3 fuzz targets (counted by `kit readme`)
+23 tests · 79 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

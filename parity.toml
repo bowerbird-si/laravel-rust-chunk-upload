@@ -68,7 +68,7 @@ tests = [
 
 [[ability]]
 id = "config.clear_timestamp"
-upstream = "config('chunk-upload.clear.timestamp') (default '-3 HOURS')"
+upstream = "config('chunk-upload.clear.timestamp') (default '-3 HOURS'); parses relative past durations (non-past offsets and calendar strings rejected)"
 status = "covered"
 core = true
 tests = [
@@ -135,7 +135,7 @@ upstream = "config('chunk-upload.handlers.custom') (default [])"
 status = "covered"
 core = false
 tests = [
-  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload/tests/adapter.rs::adapter_config_defaults_and_handler_overrides_work",
   "crates/laravel-rust-chunk-upload-core/tests/security.rs::test_chunk_probe_custom_handler_and_response_helpers",
   "conformance/fixtures/config-defaults.json#config-handlers-custom",
 ]
@@ -146,7 +146,7 @@ upstream = "config('chunk-upload.handlers.override') (default [])"
 status = "covered"
 core = false
 tests = [
-  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload/tests/adapter.rs::adapter_config_defaults_and_handler_overrides_work",
   "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_detection_matches_php_fixtures",
   "conformance/fixtures/config-defaults.json#config-handlers-override",
 ]
@@ -181,12 +181,13 @@ tests = [
 
 [[ability]]
 id = "handler.content_range"
-upstream = "ContentRangeUploadHandler (RFC 7233 Content-Range header / Blueimp jQuery-File-Upload)"
+upstream = "ContentRangeUploadHandler (RFC 7233 Content-Range header / Blueimp jQuery-File-Upload; malformed headers fail closed with HTTP 400)"
 status = "covered"
 core = true
 tests = [
   "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_behavior_and_scoping_match_php_fixtures",
   "crates/laravel-rust-chunk-upload-core/tests/security.rs::rejects_invalid_out_of_range_and_overlapping_content_ranges",
+  "crates/laravel-rust-chunk-upload-core/tests/security.rs::sequential_order_content_range_chunk_count_single_isolation_and_flow_timeout_rollback",
   "conformance/fixtures/handler-behavior.json#content-range-first-chunk",
   "conformance/fixtures/handler-behavior.json#content-range-last-chunk",
 ]
@@ -334,12 +335,13 @@ tests = [
 
 [[ability]]
 id = "save.parallel_chunk"
-upstream = "ParallelSave stores parallel/out-of-order parts, computes floor percentage, sorts numerically, and merges atomically"
+upstream = "ParallelSave stores parallel/out-of-order parts, computes floor percentage, sorts numerically, and merges completed parts"
 status = "covered"
 core = true
 tests = [
   "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::save_flows_match_php_fixtures",
   "crates/laravel-rust-chunk-upload-core/tests/security.rs::parallel_concurrent_dropzone_upload_merges_atomically_once",
+  "crates/laravel-rust-chunk-upload-core/tests/security.rs::parallel_prewrite_total_quota_immutable_manifest_and_completed_replay_rejected",
   "conformance/fixtures/save-flows.json#save-dropzone-parallel-out-of-order",
   "conformance/fixtures/save-flows.json#save-resumablejs-parallel-ten-chunks-natural-sort",
   "conformance/fixtures/save-flows.json#save-flowjs-parallel",
@@ -382,7 +384,7 @@ tests = [
 
 [[ability]]
 id = "provider.service_provider"
-upstream = "ChunkUploadServiceProvider registers config, ChunkStorage, FileReceiver, uploads:clear command, scheduler task, and handler registry"
+upstream = "ChunkUploadServiceProvider registers config, DiskChunkStorage, HandlerFactory, uploads:clear command, and scheduler task (LaravelFileReceiver is constructed per request)"
 status = "covered"
 core = true
 tests = [

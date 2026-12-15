@@ -6,9 +6,9 @@ use laravel::config::{Env, Section};
 use laravel_rust_chunk_upload_core::{
     ChunkUploadError, CoreConfig, DEFAULT_CLEAR_SCHEDULE_CRON, DEFAULT_CLEAR_SCHEDULE_ENABLED,
     DEFAULT_CLEAR_TIMESTAMP, DEFAULT_LOGGING_ENABLED, DEFAULT_MAX_CHUNK_COUNT, DEFAULT_MAX_CHUNK_SIZE,
-    DEFAULT_MAX_IDENTIFIER_BYTES, DEFAULT_MAX_TOTAL_SIZE, DEFAULT_PARALLEL_MERGE_WAIT,
-    DEFAULT_STORAGE_CHUNKS, DEFAULT_STORAGE_DISK, DEFAULT_USE_BROWSER_FOR_NAME, DEFAULT_USE_SESSION_FOR_NAME,
-    HandlerFactory, HandlerKind, UploadQuotas,
+    DEFAULT_MAX_IDENTIFIER_BYTES, DEFAULT_MAX_SINGLE_FILE_SIZE, DEFAULT_MAX_TOTAL_SIZE,
+    DEFAULT_PARALLEL_MERGE_WAIT, DEFAULT_STORAGE_CHUNKS, DEFAULT_STORAGE_DISK, DEFAULT_USE_BROWSER_FOR_NAME,
+    DEFAULT_USE_SESSION_FOR_NAME, HandlerFactory, HandlerKind, UploadQuotas,
 };
 
 /// Parses a boolean environment variable using PHP `FILTER_VALIDATE_BOOLEAN` semantics.
@@ -150,6 +150,10 @@ pub struct ChunkUploadConfig {
     #[env("CHUNK_UPLOAD_MAX_CHUNK_SIZE", default = DEFAULT_MAX_CHUNK_SIZE)]
     pub max_chunk_size: u64,
 
+    /// Maximum single non-chunked upload size in bytes (`CHUNK_UPLOAD_MAX_SINGLE_FILE_SIZE`, default 16 MiB).
+    #[env("CHUNK_UPLOAD_MAX_SINGLE_FILE_SIZE", default = DEFAULT_MAX_SINGLE_FILE_SIZE)]
+    pub max_single_file_size: u64,
+
     /// Maximum number of chunks per upload (`CHUNK_UPLOAD_MAX_CHUNK_COUNT`, default 10,000).
     #[env("CHUNK_UPLOAD_MAX_CHUNK_COUNT", default = DEFAULT_MAX_CHUNK_COUNT)]
     pub max_chunk_count: u64,
@@ -174,6 +178,7 @@ impl ChunkUploadConfig {
         let quotas = UploadQuotas::new()
             .with_max_total_size(self.max_total_size)
             .with_max_chunk_size(self.max_chunk_size)
+            .with_max_single_file_size(self.max_single_file_size.min(self.max_total_size))
             .with_max_chunk_count(self.max_chunk_count)
             .with_max_identifier_bytes(self.max_identifier_bytes);
 

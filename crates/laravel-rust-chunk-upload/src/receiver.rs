@@ -68,14 +68,14 @@ impl LaravelFileReceiver {
     ///
     /// # Errors
     ///
-    /// Returns [`ChunkUploadError`] if file metadata inspection or handler detection fails.
+    /// Returns [`ChunkUploadError`] if request parsing, file inspection, or handler detection fails.
     pub async fn from_request(
         request: &Request,
         field_name: &str,
         storage: DiskChunkStorage,
         factory: HandlerFactory,
     ) -> Result<Self, ChunkUploadError> {
-        let extracted = extract_request(request).await?;
+        let extracted = extract_request(request, storage.config().quotas.max_identifier_bytes).await?;
         let file = extracted
             .files
             .into_iter()
@@ -90,13 +90,13 @@ impl LaravelFileReceiver {
     ///
     /// # Errors
     ///
-    /// Returns [`ChunkUploadError`] if file inspection or handler detection fails.
+    /// Returns [`ChunkUploadError`] if request parsing, file inspection, or handler detection fails.
     pub async fn from_request_first_file(
         request: &Request,
         storage: DiskChunkStorage,
         factory: HandlerFactory,
     ) -> Result<Self, ChunkUploadError> {
-        let extracted = extract_request(request).await?;
+        let extracted = extract_request(request, storage.config().quotas.max_identifier_bytes).await?;
         let file = extracted.files.into_iter().next().map(|(_, f)| f);
         Self::build_internal(file, extracted.chunk_request, storage, factory, None)
     }
@@ -105,14 +105,14 @@ impl LaravelFileReceiver {
     ///
     /// # Errors
     ///
-    /// Returns [`ChunkUploadError`] if file inspection or handler detection fails.
+    /// Returns [`ChunkUploadError`] if request parsing, file inspection, or handler detection fails.
     pub async fn from_uploaded_file(
         file: UploadedFile,
         request: &Request,
         storage: DiskChunkStorage,
         factory: HandlerFactory,
     ) -> Result<Self, ChunkUploadError> {
-        let extracted = extract_request(request).await?;
+        let extracted = extract_request(request, storage.config().quotas.max_identifier_bytes).await?;
         Self::build_internal(Some(file), extracted.chunk_request, storage, factory, None)
     }
 
@@ -185,7 +185,7 @@ impl LaravelFileReceiver {
     ///
     /// # Errors
     ///
-    /// Returns quota, range, missing-chunk, unsafe-path, or storage errors.
+    /// Returns quota, range, missing-chunk, already-completed, unsafe-path, or storage errors.
     pub async fn receive(self) -> Result<DiskReceiveOutcome, ChunkUploadError> {
         let (Some(payload), Some(handler)) = (self.payload, self.handler) else {
             return Ok(DiskReceiveOutcome::Missing);
@@ -195,7 +195,11 @@ impl LaravelFileReceiver {
     }
 
     /// Checks whether a parallel chunk already exists on disk for Resumable.js / Flow.js `GET`
-    /// `testChunks` probes.
+    /// `testChunks` probes using the default session/browser scope.
+    ///
+    /// For endpoints that use [`with_custom_scope`](Self::with_custom_scope) on `POST`, call
+    /// [`test_chunk_with_scope`](Self::test_chunk_with_scope) or
+    /// [`test_chunk_from_request`](Self::test_chunk_from_request) with the exact same scope.
     ///
     /// # Errors
     ///
@@ -206,8 +210,70 @@ impl LaravelFileReceiver {
         storage: &DiskChunkStorage,
         factory: &HandlerFactory,
     ) -> Result<(HandlerKind, TestChunkStatus), ChunkUploadError> {
-        let extracted = extract_request(request).await?;
-        let detected = factory.resolve(&extracted.chunk_request, filename, storage.config(), None)?;
+        Self::test_chunk_with_scope(request, filename, None, storage, factory).await
+    }
+
+    /// Checks whether a parallel chunk already exists on disk for Resumable.js / Flow.js `GET`
+    /// `testChunks` probes, applying the same optional `custom_scope` used on `POST`.
+    ///
+    /// # Errors
+    ///
+    /// Returns handler detection, parameter, or storage errors.
+    pub async fn test_chunk_with_scope(
+        request: &Request,
+        filename: &str,
+        custom_scope: Option<&str>,
+        storage: &DiskChunkStorage,
+        factory: &HandlerFactory,
+    ) -> Result<(HandlerKind, TestChunkStatus), ChunkUploadError> {
+        let extracted = extract_request(request, storage.config().quotas.max_identifier_bytes).await?;
+        let chunk_request = match custom_scope {
+            Some(scope) => extracted.chunk_request.with_custom_scope(scope),
+            None => extracted.chunk_request,
+        };
+        Self::probe_chunk_request(&chunk_request, filename, storage, factory).await
+    }
+
+    /// Checks whether a parallel chunk already exists on disk for Resumable.js / Flow.js `GET`
+    /// `testChunks` probes, automatically reading the percent-decoded `resumableFilename` or
+    /// `flowFilename` query parameter and applying the optional `custom_scope`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChunkUploadError::InvalidChunkParameters`] if neither `resumableFilename` nor
+    /// `flowFilename` is present, or handler/storage errors.
+    pub async fn test_chunk_from_request(
+        request: &Request,
+        custom_scope: Option<&str>,
+        storage: &DiskChunkStorage,
+        factory: &HandlerFactory,
+    ) -> Result<(HandlerKind, TestChunkStatus), ChunkUploadError> {
+        let extracted = extract_request(request, storage.config().quotas.max_identifier_bytes).await?;
+        let filename = extracted
+            .chunk_request
+            .param("resumableFilename")
+            .or_else(|| extracted.chunk_request.param("flowFilename"))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                ChunkUploadError::InvalidChunkParameters(
+                    "missing resumableFilename or flowFilename parameter for chunk probe".to_owned(),
+                )
+            })?;
+        let chunk_request = match custom_scope {
+            Some(scope) => extracted.chunk_request.with_custom_scope(scope),
+            None => extracted.chunk_request,
+        };
+        Self::probe_chunk_request(&chunk_request, &filename, storage, factory).await
+    }
+
+    async fn probe_chunk_request(
+        chunk_request: &ChunkRequest,
+        filename: &str,
+        storage: &DiskChunkStorage,
+        factory: &HandlerFactory,
+    ) -> Result<(HandlerKind, TestChunkStatus), ChunkUploadError> {
+        let detected = factory.resolve(chunk_request, filename, storage.config(), None)?;
         detected.validate_for_save(storage.config())?;
 
         let kind = detected.kind().clone();

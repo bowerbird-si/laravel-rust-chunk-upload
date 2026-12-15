@@ -20,8 +20,10 @@
 mod config;
 mod error;
 mod handler;
+mod manifest;
 mod naming;
 mod receiver;
+mod request;
 mod response;
 mod save;
 mod storage;
@@ -29,9 +31,10 @@ mod storage;
 pub use config::{
     CoreConfig, DEFAULT_CLEAR_SCHEDULE_CRON, DEFAULT_CLEAR_SCHEDULE_ENABLED, DEFAULT_CLEAR_TIMESTAMP,
     DEFAULT_LOGGING_ENABLED, DEFAULT_MAX_CHUNK_COUNT, DEFAULT_MAX_CHUNK_SIZE, DEFAULT_MAX_IDENTIFIER_BYTES,
-    DEFAULT_MAX_TOTAL_SIZE, DEFAULT_PARALLEL_MERGE_WAIT, DEFAULT_PARALLEL_POLL_INTERVAL,
-    DEFAULT_STORAGE_CHUNKS, DEFAULT_STORAGE_DISK, DEFAULT_USE_BROWSER_FOR_NAME, DEFAULT_USE_SESSION_FOR_NAME,
-    UploadQuotas, parse_clear_timestamp, validate_chunks_directory,
+    DEFAULT_MAX_SINGLE_FILE_SIZE, DEFAULT_MAX_TOTAL_SIZE, DEFAULT_PARALLEL_MERGE_WAIT,
+    DEFAULT_PARALLEL_POLL_INTERVAL, DEFAULT_STORAGE_CHUNKS, DEFAULT_STORAGE_DISK,
+    DEFAULT_USE_BROWSER_FOR_NAME, DEFAULT_USE_SESSION_FOR_NAME, UploadQuotas, parse_clear_timestamp,
+    validate_chunks_directory,
 };
 pub use error::ChunkUploadError;
 pub use handler::{
@@ -43,14 +46,16 @@ pub use handler::{
     RESUMABLE_CHUNK_NUMBER_KEY, RESUMABLE_IDENTIFIER_KEY, RESUMABLE_TOTAL_CHUNKS_KEY, SIMPLE_CHUNK_KEY,
     SIMPLE_TOTAL_CHUNKS_KEY, SaveMode, build_builtin, builtin_can_be_used, ceil_percentage, floor_percentage,
 };
-pub use naming::{CHUNK_EXTENSION, NamingScope, StorageKey, UPLOAD_SEGMENT_LENGTH, UPLOAD_SHARD_LENGTH};
+pub use manifest::{MANIFEST_SCHEMA_VERSION, ManifestMode, UploadManifest};
+pub use naming::{
+    CHUNK_EXTENSION, LOCK_STRIPES, LOCKS_DIR_NAME, MANIFEST_EXTENSION, NamingScope, StorageKey,
+    UPLOAD_SEGMENT_LENGTH, UPLOAD_SHARD_LENGTH,
+};
 pub use receiver::{FileReceiver, ReceiveOutcome};
-pub use request::{ChunkRequest, UploadPayload, UploadSource, sanitize_display_name};
+pub use request::{ChunkRequest, UploadPayload, UploadSource, parse_query_pairs, sanitize_display_name};
 pub use response::{BlueimpFileEntry, BlueimpUploadResponse, ChunkProgressResponse, TestChunkStatus};
 pub use save::{AssembledFile, SaveResult, has_contiguous_parts, save_chunk_local};
 pub use storage::{ChunkFileEntry, ClearReport, LocalChunkStorage};
-
-mod request;
 
 /// Returns the version of this crate.
 ///

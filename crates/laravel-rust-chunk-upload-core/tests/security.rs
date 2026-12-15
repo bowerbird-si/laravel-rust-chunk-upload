@@ -42,7 +42,8 @@ fn client_identifiers_and_filenames_never_build_unsafe_paths() {
             key.upload_dir("chunks"),
             key.part_path("chunks", 1).unwrap(),
             key.merged_file_path("chunks"),
-            key.lock_file_path("chunks"),
+            key.manifest_path("chunks"),
+            StorageKey::lock_stripe_path("chunks", key.lock_stripe()),
             key.merge_temp_path("chunks", 42),
             key.part_temp_path("chunks", 1, 42),
         ];
@@ -494,7 +495,7 @@ fn test_chunk_probe_custom_handler_and_response_helpers() {
         .unwrap();
     assert_eq!(detected, HandlerKind::Custom("custom-header".to_owned()));
 
-    // Clear timestamp parser checks
+    // Clear timestamp parser checks (including PHP strtotime multi-clause relative signs)
     assert_eq!(
         parse_clear_timestamp("-3 HOURS").unwrap(),
         Duration::from_secs(3 * 3600)
@@ -503,6 +504,298 @@ fn test_chunk_probe_custom_handler_and_response_helpers() {
         parse_clear_timestamp("30 minutes ago").unwrap(),
         Duration::from_secs(1800)
     );
+    assert_eq!(
+        parse_clear_timestamp("-1 day 2 hours").unwrap(),
+        Duration::from_secs(22 * 3600)
+    );
+    assert!(parse_clear_timestamp("-1 hour 2 hours").is_err());
     assert!(parse_clear_timestamp("+1 minute").is_err());
     assert!(parse_clear_timestamp("0 hours").is_err());
+}
+
+#[test]
+fn parallel_prewrite_total_quota_immutable_manifest_and_completed_replay_rejected() {
+    let tmp = TempDir::new().unwrap();
+    let quotas = UploadQuotas::new()
+        .with_max_chunk_size(10)
+        .with_max_total_size(15)
+        .with_max_chunk_count(4);
+    let config = CoreConfig::default()
+        .with_use_session_for_name(false)
+        .with_quotas(quotas);
+    let storage = LocalChunkStorage::new(tmp.path(), config.clone()).unwrap();
+    let factory = HandlerFactory::default();
+
+    // Chunk 1 of 3 (10 bytes): stored (10 <= 15).
+    let req1 = ChunkRequest::new()
+        .with_param("dzuuid", "budget-uuid")
+        .with_param("dzchunkindex", "0")
+        .with_param("dztotalchunkcount", "3");
+    let s1 = FileReceiver::new(
+        Some(UploadPayload::from_bytes("big.bin", vec![b'a'; 10])),
+        req1,
+        &storage,
+        config.clone(),
+        &factory,
+    )
+    .unwrap()
+    .receive()
+    .unwrap()
+    .into_saved()
+    .unwrap();
+    assert!(!s1.is_finished());
+
+    // Chunk 2 of 3 (6 bytes): projected total 16 > 15 -> rejected BEFORE writing part 2!
+    let req2_over = ChunkRequest::new()
+        .with_param("dzuuid", "budget-uuid")
+        .with_param("dzchunkindex", "1")
+        .with_param("dztotalchunkcount", "3");
+    let err = FileReceiver::new(
+        Some(UploadPayload::from_bytes("big.bin", vec![b'b'; 6])),
+        req2_over,
+        &storage,
+        config.clone(),
+        &factory,
+    )
+    .unwrap()
+    .receive()
+    .unwrap_err();
+    assert_eq!(err, ChunkUploadError::TotalSizeExceeded { actual: 16, max: 15 });
+    let key = s1.storage_key().unwrap();
+    assert!(!storage.has_chunk_part(key, 2).unwrap());
+
+    // Attempting to lower dztotalchunkcount from 3 to 2 mid-upload is rejected by manifest!
+    let req_shrink = ChunkRequest::new()
+        .with_param("dzuuid", "budget-uuid")
+        .with_param("dzchunkindex", "1")
+        .with_param("dztotalchunkcount", "2");
+    let err = FileReceiver::new(
+        Some(UploadPayload::from_bytes("big.bin", b"ok".to_vec())),
+        req_shrink,
+        &storage,
+        config.clone(),
+        &factory,
+    )
+    .unwrap()
+    .receive()
+    .unwrap_err();
+    assert!(matches!(err, ChunkUploadError::InvalidChunkParameters(_)));
+
+    // Finish cleanly with 3 + 2 bytes (total 15 <= 15).
+    let req2 = ChunkRequest::new()
+        .with_param("dzuuid", "budget-uuid")
+        .with_param("dzchunkindex", "1")
+        .with_param("dztotalchunkcount", "3");
+    FileReceiver::new(
+        Some(UploadPayload::from_bytes("big.bin", b"bbb".to_vec())),
+        req2,
+        &storage,
+        config.clone(),
+        &factory,
+    )
+    .unwrap()
+    .receive()
+    .unwrap();
+
+    let req3 = ChunkRequest::new()
+        .with_param("dzuuid", "budget-uuid")
+        .with_param("dzchunkindex", "2")
+        .with_param("dztotalchunkcount", "3");
+    let finished = FileReceiver::new(
+        Some(UploadPayload::from_bytes("big.bin", b"cc".to_vec())),
+        req3.clone(),
+        &storage,
+        config.clone(),
+        &factory,
+    )
+    .unwrap()
+    .receive()
+    .unwrap()
+    .into_saved()
+    .unwrap();
+    assert!(finished.is_finished());
+    assert_eq!(finished.file().unwrap().size(), 15);
+
+    // Replaying chunk 3 after completion returns UploadAlreadyCompleted (HTTP 409) without overwriting.
+    let replay_err = FileReceiver::new(
+        Some(UploadPayload::from_bytes("big.bin", b"ZZ".to_vec())),
+        req3,
+        &storage,
+        config,
+        &factory,
+    )
+    .unwrap()
+    .receive()
+    .unwrap_err();
+    assert_eq!(replay_err, ChunkUploadError::UploadAlreadyCompleted);
+    assert_eq!(replay_err.http_status_code(), 409);
+    assert_eq!(finished.file().unwrap().read_bytes().unwrap(), b"aaaaaaaaaabbbcc");
+}
+
+#[test]
+fn sequential_order_content_range_chunk_count_single_isolation_and_flow_timeout_rollback() {
+    let tmp = TempDir::new().unwrap();
+    let quotas = UploadQuotas::new()
+        .with_max_chunk_size(10)
+        .with_max_single_file_size(8)
+        .with_max_total_size(50)
+        .with_max_chunk_count(2);
+    let config = CoreConfig::default()
+        .with_use_session_for_name(false)
+        .with_quotas(quotas)
+        .with_parallel_merge_wait(Duration::from_millis(25));
+    let storage = LocalChunkStorage::new(tmp.path(), config.clone()).unwrap();
+    let factory = HandlerFactory::default();
+
+    // 1. Out-of-order Plupload sequential chunk (jumping directly to chunk 1 of 2) is rejected.
+    let req_skip = ChunkRequest::new()
+        .with_param("chunk", "1")
+        .with_param("chunks", "2");
+    let err = FileReceiver::new(
+        Some(UploadPayload::from_bytes("seq.bin", b"tail".to_vec())),
+        req_skip,
+        &storage,
+        config.clone(),
+        &factory,
+    )
+    .unwrap()
+    .receive()
+    .unwrap_err();
+    assert!(matches!(err, ChunkUploadError::InvalidChunkParameters(_)));
+
+    // 2. Content-Range enforces max_chunk_count (= 2): 3rd chunk rejected with ChunkCountExceeded.
+    for (hdr, body) in [("bytes 0-1/6", b"ab"), ("bytes 2-3/6", b"cd")] {
+        let req = ChunkRequest::new().with_header("Content-Range", hdr);
+        FileReceiver::new(
+            Some(UploadPayload::from_bytes("cr.bin", body.to_vec())),
+            req,
+            &storage,
+            config.clone(),
+            &factory,
+        )
+        .unwrap()
+        .receive()
+        .unwrap();
+    }
+    let req3 = ChunkRequest::new().with_header("Content-Range", "bytes 4-5/6");
+    let err = FileReceiver::new(
+        Some(UploadPayload::from_bytes("cr.bin", b"ef".to_vec())),
+        req3,
+        &storage,
+        config.clone(),
+        &factory,
+    )
+    .unwrap()
+    .receive()
+    .unwrap_err();
+    assert_eq!(err, ChunkUploadError::ChunkCountExceeded { count: 3, max: 2 });
+
+    // 3. Malformed Content-Range header never falls through to Single.
+    let req_bad_cr = ChunkRequest::new().with_header("Content-Range", "bytes 0-1/10 trailing");
+    let err = FileReceiver::new(
+        Some(UploadPayload::from_bytes("cr.bin", b"ab".to_vec())),
+        req_bad_cr,
+        &storage,
+        config.clone(),
+        &factory,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ChunkUploadError::InvalidContentRange(_)));
+    assert_eq!(err.http_status_code(), 400);
+
+    // 4. Single upload enforces max_single_file_size (8) and isolates validated copy at unique path.
+    let err = FileReceiver::new(
+        Some(UploadPayload::from_bytes("one.bin", vec![b'x'; 9])),
+        ChunkRequest::new(),
+        &storage,
+        config.clone(),
+        &factory,
+    )
+    .unwrap()
+    .receive()
+    .unwrap_err();
+    assert_eq!(err, ChunkUploadError::TotalSizeExceeded { actual: 9, max: 8 });
+
+    let src = tmp.path().join("client_src.bin");
+    fs::write(&src, b"original").unwrap();
+    let s1 = FileReceiver::new(
+        Some(UploadPayload::from_path("same.bin", &src).unwrap()),
+        ChunkRequest::new(),
+        &storage,
+        config.clone(),
+        &factory,
+    )
+    .unwrap()
+    .receive()
+    .unwrap()
+    .into_saved()
+    .unwrap();
+    fs::write(&src, b"mutated!").unwrap();
+    let s2 = FileReceiver::new(
+        Some(UploadPayload::from_path("same.bin", &src).unwrap()),
+        ChunkRequest::new(),
+        &storage,
+        config.clone(),
+        &factory,
+    )
+    .unwrap()
+    .receive()
+    .unwrap()
+    .into_saved()
+    .unwrap();
+    assert_eq!(s1.file().unwrap().read_bytes().unwrap(), b"original");
+    assert_eq!(s2.file().unwrap().read_bytes().unwrap(), b"mutated!");
+    assert_ne!(s1.file().unwrap().path(), s2.file().unwrap().path());
+
+    // 5. Flow.js final chunk poll timeout rolls back the final part so testChunks does not deadlock.
+    let flow_last = ChunkRequest::new()
+        .with_param("flowIdentifier", "flow-timeout-1")
+        .with_param("flowChunkNumber", "2")
+        .with_param("flowTotalChunks", "2");
+    let err = FileReceiver::new(
+        Some(UploadPayload::from_bytes("f.bin", b"part2".to_vec())),
+        flow_last.clone(),
+        &storage,
+        config.clone(),
+        &factory,
+    )
+    .unwrap()
+    .receive()
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ChunkUploadError::MissingChunkFiles {
+            expected: 2,
+            found: 1,
+        }
+    );
+    let (_, probe) = FileReceiver::test_chunk(&flow_last, "f.bin", &storage, &config, &factory).unwrap();
+    assert_eq!(probe, TestChunkStatus::Missing);
+
+    // 6. Session + Browser combined scoping and distinct concrete handler keys for "cnr" handlers.
+    let both_cfg = CoreConfig::default()
+        .with_use_session_for_name(true)
+        .with_use_browser_for_name(true);
+    let req_a = ChunkRequest::new()
+        .with_session_id("sess-1")
+        .with_remote_addr("10.0.0.1")
+        .with_header("user-agent", "AgentA");
+    let req_b = ChunkRequest::new()
+        .with_session_id("sess-1")
+        .with_remote_addr("10.0.0.2")
+        .with_header("user-agent", "AgentA");
+    assert_ne!(
+        NamingScope::resolve(&both_cfg, &req_a),
+        NamingScope::resolve(&both_cfg, &req_b)
+    );
+
+    let plupload_req = ChunkRequest::new()
+        .with_param("chunk", "0")
+        .with_param("chunks", "2");
+    let simple_req = ChunkRequest::new()
+        .with_param("chunkNumber", "1")
+        .with_param("totalChunks", "2");
+    let h_pl = factory.resolve(&plupload_req, "doc.pdf", &config, None).unwrap();
+    let h_si = factory.resolve(&simple_req, "doc.pdf", &config, None).unwrap();
+    assert_ne!(h_pl.storage_key(), h_si.storage_key());
 }

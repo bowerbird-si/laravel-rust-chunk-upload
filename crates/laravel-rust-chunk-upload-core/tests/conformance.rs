@@ -155,6 +155,19 @@ fn handler_detection_matches_php_fixtures() {
             .map(|name| HandlerKind::parse_builtin(name).unwrap());
 
         let result = factory.detect(&req, fallback);
+        if expected.id == "detect-content-range-invalid-format-falls-back" {
+            // Documented fail-closed behavior: Rust rejects a present, malformed Content-Range
+            // header with HTTP 400 rather than falling back to SingleUploadHandler.
+            assert_eq!(expected.handler.as_deref(), Some("SingleUploadHandler"));
+            let err = result.unwrap_err();
+            assert!(
+                matches!(err, ChunkUploadError::InvalidContentRange(_)),
+                "case {}: expected InvalidContentRange, got {err:?}",
+                expected.id
+            );
+            assert_eq!(err.http_status_code(), 400);
+            continue;
+        }
         if let Some(err_info) = expected.error {
             let err = result.unwrap_err();
             match err_info.class.as_str() {
@@ -165,6 +178,7 @@ fn handler_detection_matches_php_fixtures() {
                         "case {}",
                         expected.id
                     );
+                    assert_eq!(err.http_status_code(), 400);
                 }
                 "ChunkInvalidValueException" => {
                     assert!(
@@ -265,7 +279,7 @@ fn handler_behavior_and_scoping_match_php_fixtures() {
 
         if let Some(bs) = expected.get("bytes_start").and_then(Value::as_u64) {
             let (act_s, act_e, act_t) = match handler.content_range() {
-                Some(r) => (r.bytes_start, r.bytes_end, r.bytes_total),
+                Some(r) => (r.bytes_start(), r.bytes_end(), r.bytes_total()),
                 None => (0, 0, 0),
             };
             assert_eq!(act_s, bs, "case {id}: bytes_start");
@@ -549,6 +563,9 @@ fn list_tree(dir: &Path, prefix: &str) -> Vec<String> {
 
     let mut out = Vec::new();
     for entry in entries {
+        if entry == laravel_rust_chunk_upload_core::LOCKS_DIR_NAME {
+            continue;
+        }
         let full = dir.join(&entry);
         let rel = if prefix.is_empty() {
             entry.clone()

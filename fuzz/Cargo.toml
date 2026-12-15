@@ -31,3 +31,10 @@ path = "fuzz_targets/parse_clear_timestamp.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "parse_query_params"
+path = "fuzz_targets/parse_query_params.rs"
+test = false
+doc = false
+bench = false

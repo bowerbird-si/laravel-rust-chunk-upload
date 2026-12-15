@@ -17,6 +17,11 @@ use crate::DiskChunkStorage;
 )]
 pub struct ClearChunksCommand;
 
+impl ClearChunksCommand {
+    /// Command signature registered in the Laravel console (`uploads:clear`).
+    pub const SIGNATURE: &'static str = "uploads:clear";
+}
+
 #[laravel::console::command]
 impl ClearChunksCommand {
     async fn handle(self, console: &mut Console, storage: Inject<DiskChunkStorage>) -> laravel::Result<()> {
@@ -42,6 +47,14 @@ impl ClearChunksCommand {
         }
 
         console.info(report.summary_message());
+
+        if !report.failed.is_empty() {
+            return Err(laravel::abort_with(
+                500,
+                format!("failed to clear {} stale chunk file(s)", report.failed.len()),
+            ));
+        }
+
         Ok(())
     }
 }

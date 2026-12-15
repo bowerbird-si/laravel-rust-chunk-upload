@@ -1521,6 +1521,7 @@ version = "0.1.0"
 dependencies = [
  "laravel-rust",
  "laravel-rust-chunk-upload-core",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -1532,6 +1533,7 @@ dependencies = [
 name = "laravel-rust-chunk-upload-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "sha2",

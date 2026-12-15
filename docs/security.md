@@ -1,46 +1,53 @@
 # Security
 
-Review the trust boundaries, path isolation, quota enforcement, `Content-Range` checks, atomic merge guarantees, and application responsibilities for chunked uploads.
+Review the trust boundaries, path isolation, quota enforcement, `Content-Range` checks, lock coordination, and application responsibilities for chunked uploads.
 
 ## What this package enforces
 
 ### Path isolation via SHA-256 storage keys
 
-Client-controlled inputs—including `dzuuid`, `flowIdentifier`, `resumableIdentifier`, `client_original_name`, `User-Agent`, and session values—never enter a filesystem path directly. `StorageKey::derive` computes a length-prefixed SHA-256 hex digest (`[0-9a-f]{64}`), and all chunk directories, part files (`<u64>.part`), temporary staging files, and merged `.part` files use only lowercase hex segments and validated positive integer chunk indices.
+Client-controlled inputs—including `dzuuid`, `flowIdentifier`, `resumableIdentifier`, `client_original_name`, `User-Agent`, and session values—never enter a filesystem path directly. `StorageKey::derive` computes a length-prefixed SHA-256 hex digest (`[0-9a-f]{64}`) including the concrete handler kind, and all chunk directories, part files (`<u64>.part`), temporary staging files, manifests, and merged `.part` files use only lowercase hex segments and validated positive integer chunk indices.
 
-The configured `storage_chunks` folder is validated at startup and before every storage operation to reject empty paths, leading `/`, backslashes, NUL/control characters, drive prefixes, and `.` or `..` segments. `LocalChunkStorage` also inspects `symlink_metadata` and refuses symbolic links on chunk files, directories, and upload sources.
+The configured `storage_chunks` folder is validated at startup and before every storage operation to reject empty paths, leading `/`, backslashes, NUL/control characters, drive prefixes, and `.` or `..` segments. `LocalChunkStorage` checks `symlink_metadata`, verifies canonicalized ancestors remain inside `chunks_root`, and opens files with `O_NOFOLLOW` on Unix. On `DiskChunkStorage`, `laravel::storage::LocalDisk` anchors operations at the disk root, so keep `storage_chunks` owned by the application and free of untrusted symlinks.
 
-### Quotas enforced before writing bytes
+### Quotas enforced before publishing bytes
 
-Every upload checks `UploadQuotas` before writing chunk bytes to disk:
+Every upload enforces `UploadQuotas` while streaming from an opened file handle (never buffering whole uploads into RAM):
 
-- `max_chunk_size` (default 16 MiB): rejects oversized single chunks and bounds streaming copies.
-- `max_total_size` (default 512 MiB): checks declared totals (`Content-Range`, Dropzone, Flow.js, Resumable.js, ng-file-upload), cumulative sequential bytes, and parallel merge sums before writing.
-- `max_chunk_count` (default 10,000): rejects excessive chunk counts and out-of-range chunk indices (`0` or `> total_chunks`).
+- `max_chunk_size` (default 16 MiB): bounds every uploaded chunk stream.
+- `max_single_file_size` (default 16 MiB, `<= max_total_size`): bounds single-request non-chunked uploads and copies them into a unique server-generated path.
+- `max_total_size` (default 512 MiB): enforced before writing sequential chunks and before publishing each parallel part (`stored_total - previous_part_size + incoming_bytes <= max_total_size`).
+- `max_chunk_count` (default 10,000): enforced on parallel, indexed sequential, and `Content-Range` uploads.
 - `max_identifier_bytes` (default 256 bytes): bounds client upload identifiers before hashing.
 
 ### Strict RFC 7233 `Content-Range` checks
 
-`ContentRange::parse` requires exact `bytes <start>-<end>/<total>` syntax with `u64` bounds checking (`ContentRangeTooLarge` on overflow), `total > 0`, `start <= end`, and `end < total`. Sequential `ContentRange` saves require:
+Any present `Content-Range` header must match exact `bytes <start>-<end>/<total>` syntax with unsigned ASCII digits, `total > 0`, `start <= end`, and `end < total`. Malformed or duplicate `Content-Range` headers fail closed with HTTP `400` and never fall through to `SingleUploadHandler`. Sequential `ContentRange` saves require:
 
-- Chunk payload byte length equals `end - start + 1`.
+- Streamed chunk byte length equals `end - start + 1`.
 - First chunk starts at byte `0`.
-- Every subsequent chunk starts at the exact current accumulated size (rejecting overlapping and gapped ranges).
+- Every subsequent chunk starts at the exact current committed offset (rejecting overlapping and gapped ranges) with the same immutable total.
 
-### Atomic and parallel-safe merges
+### Immutable upload state and bounded lock stripes
 
-Each upload storage key is serialized by an exclusive lock (an in-process mutex plus OS advisory file lock on `LocalChunkStorage`, or per-key async mutex on `DiskChunkStorage`). Chunk parts are written atomically before becoming visible, and final assembly streams parts `1..=N` in numeric order into a staged write before atomically replacing the final `.part` path.
+Concurrent requests are serialized on fixed-size lock stripes (`LOCK_STRIPES = 64`), bounding lock memory to a constant across the process lifetime:
+
+- **`LocalChunkStorage`:** pairs each in-process mutex stripe with a persistent OS advisory lock file (`<chunks_root>/.locks/stripe-NN.lock`) that is never unlinked, coordinating across both threads and local processes.
+- **`DiskChunkStorage`:** uses fixed in-process async mutex stripes. For multi-process deployments sharing a disk, route chunks for the same upload key to one worker or provide external distributed coordination.
+
+Under the lock, an immutable upload manifest binds `total_chunks`, `declared_total_bytes`, sequential `next_chunk_index`, and `completed` state. Changing `total_chunks` mid-upload or sending out-of-order sequential chunks returns HTTP `400`, and replaying a completed upload returns HTTP `409 Conflict` without overwriting the already-issued file.
 
 ### Bounded `uploads:clear` cleanup
 
-`uploads:clear` operates strictly inside the validated `storage_chunks` root, deletes only regular `.part` files older than the configured past offset, skips symbolic links, and removes only subdirectories strictly below `storage_chunks` emptied by those deletions.
+`uploads:clear` operates strictly inside the validated `storage_chunks` root, accepts only explicit past relative offsets, re-checks each file's modification time under its lock stripe before deleting it, propagates listing/metadata errors, and returns a non-zero exit status if any deletion fails. `LocalChunkStorage` removes newly emptied subdirectories with atomic non-recursive `remove_dir`; `DiskChunkStorage` deletes individual stale files without calling recursive `delete_directory`.
 
 ## What your application must still do
 
-- **Authenticate and authorize uploads:** Protect upload endpoints with auth middleware and per-user rate limits. On stateless API routes without session cookies, call `LaravelFileReceiver::with_custom_scope(user_id)` to isolate uploads per principal.
-- **Never trust `client_original_name()` as a storage path:** Generate random destination filenames (or use `safe_client_name()` only for display metadata).
+- **Authenticate and authorize uploads:** Protect upload endpoints with auth middleware and per-user rate limits. On stateless API routes, reject unauthenticated callers (`401`) and pass the verified principal ID to `with_custom_scope` on `POST` and `test_chunk_with_scope` / `test_chunk_from_request` on `GET`.
+- **Use server-generated destination paths:** Move finished files to a unique server-derived path (such as `format!("uploads/{}.bin", file.storage_key().as_hex())`) and keep `safe_client_name()` strictly for display metadata so same-named uploads cannot overwrite each other.
+- **Return public error messages:** Map `ChunkUploadError` responses with `err.http_status_code()` and `err.public_message()`, keeping detailed `err.to_string()` diagnostics in server logs.
 - **Validate and scan completed files:** Inspect magic bytes and run malware scanning (for example [`laravel-rust-clamav`](https://oss.bowerbird.si/clamav/)) before serving or processing assembled files.
-- **Align HTTP body limits:** Set reverse-proxy and `LimitUploads` body size limits to match `max_chunk_size`.
+- **Align HTTP body limits:** Set reverse-proxy and `LimitUploads` body size limits to match `max_chunk_size` / `max_single_file_size`.
 
 ## Threat model and vulnerability reporting
 

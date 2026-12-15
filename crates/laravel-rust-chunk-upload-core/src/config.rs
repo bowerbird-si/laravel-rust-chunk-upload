@@ -55,6 +55,9 @@ pub const DEFAULT_MAX_TOTAL_SIZE: u64 = 512 * 1024 * 1024;
 /// Default maximum single chunk size (16 MiB).
 pub const DEFAULT_MAX_CHUNK_SIZE: u64 = 16 * 1024 * 1024;
 
+/// Default maximum non-chunked (`Single`) upload size in one request (16 MiB).
+pub const DEFAULT_MAX_SINGLE_FILE_SIZE: u64 = DEFAULT_MAX_CHUNK_SIZE;
+
 /// Default maximum number of chunks per upload.
 pub const DEFAULT_MAX_CHUNK_COUNT: u64 = 10_000;
 
@@ -77,6 +80,9 @@ pub struct UploadQuotas {
     pub max_total_size: u64,
     /// Maximum size of a single uploaded chunk in bytes.
     pub max_chunk_size: u64,
+    /// Maximum size of a single non-chunked (`Single`) upload request in bytes.
+    #[serde(default = "default_max_single_file_size")]
+    pub max_single_file_size: u64,
     /// Maximum number of chunks permitted for one upload.
     pub max_chunk_count: u64,
     /// Maximum byte length of client-supplied upload identifiers (`dzuuid`, `flowIdentifier`,
@@ -84,11 +90,16 @@ pub struct UploadQuotas {
     pub max_identifier_bytes: usize,
 }
 
+const fn default_max_single_file_size() -> u64 {
+    DEFAULT_MAX_SINGLE_FILE_SIZE
+}
+
 impl Default for UploadQuotas {
     fn default() -> Self {
         Self {
             max_total_size: DEFAULT_MAX_TOTAL_SIZE,
             max_chunk_size: DEFAULT_MAX_CHUNK_SIZE,
+            max_single_file_size: DEFAULT_MAX_SINGLE_FILE_SIZE,
             max_chunk_count: DEFAULT_MAX_CHUNK_COUNT,
             max_identifier_bytes: DEFAULT_MAX_IDENTIFIER_BYTES,
         }
@@ -102,15 +113,19 @@ impl UploadQuotas {
         Self {
             max_total_size: DEFAULT_MAX_TOTAL_SIZE,
             max_chunk_size: DEFAULT_MAX_CHUNK_SIZE,
+            max_single_file_size: DEFAULT_MAX_SINGLE_FILE_SIZE,
             max_chunk_count: DEFAULT_MAX_CHUNK_COUNT,
             max_identifier_bytes: DEFAULT_MAX_IDENTIFIER_BYTES,
         }
     }
 
-    /// Sets `max_total_size`.
+    /// Sets `max_total_size`, also clamping `max_single_file_size` when it would exceed the new total.
     #[must_use]
     pub const fn with_max_total_size(mut self, bytes: u64) -> Self {
         self.max_total_size = bytes;
+        if self.max_single_file_size > bytes {
+            self.max_single_file_size = bytes;
+        }
         self
     }
 
@@ -118,6 +133,13 @@ impl UploadQuotas {
     #[must_use]
     pub const fn with_max_chunk_size(mut self, bytes: u64) -> Self {
         self.max_chunk_size = bytes;
+        self
+    }
+
+    /// Sets `max_single_file_size` (the single-request byte limit for non-chunked `Single` uploads).
+    #[must_use]
+    pub const fn with_max_single_file_size(mut self, bytes: u64) -> Self {
+        self.max_single_file_size = bytes;
         self
     }
 
@@ -140,7 +162,7 @@ impl UploadQuotas {
     /// # Errors
     ///
     /// Returns [`ChunkUploadError::InvalidConfig`] if any quota is zero or if
-    /// `max_chunk_size > max_total_size`.
+    /// `max_chunk_size > max_total_size` or `max_single_file_size > max_total_size`.
     pub fn validate(&self) -> Result<(), ChunkUploadError> {
         if self.max_total_size == 0 {
             return Err(ChunkUploadError::InvalidConfig(
@@ -150,6 +172,11 @@ impl UploadQuotas {
         if self.max_chunk_size == 0 {
             return Err(ChunkUploadError::InvalidConfig(
                 "max_chunk_size must be greater than zero".to_owned(),
+            ));
+        }
+        if self.max_single_file_size == 0 {
+            return Err(ChunkUploadError::InvalidConfig(
+                "max_single_file_size must be greater than zero".to_owned(),
             ));
         }
         if self.max_chunk_count == 0 {
@@ -165,6 +192,11 @@ impl UploadQuotas {
         if self.max_chunk_size > self.max_total_size {
             return Err(ChunkUploadError::InvalidConfig(
                 "max_chunk_size must not exceed max_total_size".to_owned(),
+            ));
+        }
+        if self.max_single_file_size > self.max_total_size {
+            return Err(ChunkUploadError::InvalidConfig(
+                "max_single_file_size must not exceed max_total_size".to_owned(),
             ));
         }
         Ok(())
@@ -380,11 +412,14 @@ pub fn validate_chunks_directory(dir: &str) -> Result<String, ChunkUploadError> 
 }
 
 /// Parses a PHP-style relative clear timestamp expression such as `"-3 HOURS"`, `"-30 minutes"`,
-/// `"-1 day"`, or `"-45 seconds"` into a positive [`Duration`] representing how old a `.part`
-/// file must be to be cleared.
+/// `"-1 day 2 hours"`, or `"2 days ago"` into a positive [`Duration`] representing how old a
+/// `.part` file must be to be cleared.
 ///
-/// Only past-directed offsets (`-<N> <unit>` or `<N> <unit> ago`) are accepted; future offsets
-/// (such as `"+1 minute"`) are rejected so misconfiguration cannot delete active uploads.
+/// Follows PHP `strtotime()` relative-offset signs: unsigned clauses without `ago` are positive
+/// (so `"-1 day 2 hours"` evaluates to `-22 hours`), while `ago` negates an unsigned clause.
+/// Only expressions whose net offset is strictly in the past are accepted; zero or future offsets
+/// (such as `"+1 minute"` or `"-1 hour 2 hours"`) and non-relative calendar strings are rejected
+/// so misconfiguration cannot delete active uploads.
 ///
 /// # Errors
 ///
@@ -399,63 +434,103 @@ pub fn parse_clear_timestamp(expr: &str) -> Result<Duration, ChunkUploadError> {
     }
 
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    let (amount_str, unit_str) = match tokens.as_slice() {
-        [num, unit] => {
-            let Some(rest) = num.strip_prefix('-') else {
+    let mut i = 0;
+    let mut net_secs: i128 = 0;
+    let mut clause_count = 0usize;
+
+    while i < tokens.len() {
+        // Parse optional detached sign (`- 3 hours` / `+ 2 hours`) or attached sign (`-3 hours` / `+2 hours`).
+        let (explicit_sign, amount_str) = if tokens[i] == "-" || tokens[i] == "+" {
+            let sign = if tokens[i] == "-" { -1_i128 } else { 1_i128 };
+            i += 1;
+            let Some(num_tok) = tokens.get(i) else {
                 return Err(ChunkUploadError::InvalidConfig(format!(
-                    "clear.timestamp must be a past offset like '-3 HOURS', got {expr:?}"
+                    "unsupported clear.timestamp expression {expr:?}"
                 )));
             };
-            (rest, *unit)
+            if num_tok.starts_with('-') || num_tok.starts_with('+') {
+                return Err(ChunkUploadError::InvalidConfig(format!(
+                    "clear.timestamp {expr:?} has duplicate sign"
+                )));
+            }
+            (Some(sign), *num_tok)
+        } else if let Some(rest) = tokens[i].strip_prefix('-') {
+            (Some(-1_i128), rest)
+        } else if let Some(rest) = tokens[i].strip_prefix('+') {
+            (Some(1_i128), rest)
+        } else {
+            (None, tokens[i])
+        };
+        i += 1;
+
+        if amount_str.is_empty() || !amount_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ChunkUploadError::InvalidConfig(format!(
+                "clear.timestamp amount must be a positive integer, got {expr:?}"
+            )));
         }
-        ["-", num, unit] => (*num, *unit),
-        [num, unit, ago] if ago.eq_ignore_ascii_case("ago") => {
-            if num.starts_with('-') || num.starts_with('+') {
+        let amount: u64 = amount_str.parse().map_err(|_| {
+            ChunkUploadError::InvalidConfig(format!("clear.timestamp amount overflow in {expr:?}"))
+        })?;
+        if amount == 0 {
+            return Err(ChunkUploadError::InvalidConfig(
+                "clear.timestamp offset must be greater than zero".to_owned(),
+            ));
+        }
+
+        let Some(unit_str) = tokens.get(i).copied() else {
+            return Err(ChunkUploadError::InvalidConfig(format!(
+                "missing time unit in clear.timestamp expression {expr:?}"
+            )));
+        };
+        i += 1;
+
+        let unit_lower = unit_str.to_ascii_lowercase();
+        let unit_seconds: u64 = match unit_lower.as_str() {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+            "d" | "day" | "days" => 86_400,
+            "w" | "week" | "weeks" => 604_800,
+            _ => {
+                return Err(ChunkUploadError::InvalidConfig(format!(
+                    "unsupported clear.timestamp unit {unit_str:?}"
+                )));
+            }
+        };
+
+        let has_ago = tokens.get(i).is_some_and(|tok| tok.eq_ignore_ascii_case("ago"));
+        let sign = if has_ago {
+            if explicit_sign.is_some() {
                 return Err(ChunkUploadError::InvalidConfig(format!(
                     "clear.timestamp {expr:?} has invalid sign with 'ago'"
                 )));
             }
-            (*num, *unit)
-        }
-        _ => {
-            return Err(ChunkUploadError::InvalidConfig(format!(
-                "unsupported clear.timestamp expression {expr:?}"
-            )));
-        }
-    };
+            i += 1;
+            -1_i128
+        } else {
+            explicit_sign.unwrap_or(1_i128)
+        };
 
-    if amount_str.is_empty() || !amount_str.bytes().all(|b| b.is_ascii_digit()) {
+        let clause_secs = amount.checked_mul(unit_seconds).ok_or_else(|| {
+            ChunkUploadError::InvalidConfig(format!("clear.timestamp duration overflow in {expr:?}"))
+        })?;
+        let signed_clause = i128::from(clause_secs).checked_mul(sign).ok_or_else(|| {
+            ChunkUploadError::InvalidConfig(format!("clear.timestamp duration overflow in {expr:?}"))
+        })?;
+        net_secs = net_secs.checked_add(signed_clause).ok_or_else(|| {
+            ChunkUploadError::InvalidConfig(format!("clear.timestamp duration overflow in {expr:?}"))
+        })?;
+        clause_count += 1;
+    }
+
+    if clause_count == 0 || net_secs >= 0 {
         return Err(ChunkUploadError::InvalidConfig(format!(
-            "clear.timestamp amount must be a positive integer, got {expr:?}"
+            "clear.timestamp must resolve to a past offset, got {expr:?}"
         )));
     }
 
-    let amount: u64 = amount_str.parse().map_err(|_| {
-        ChunkUploadError::InvalidConfig(format!("clear.timestamp amount overflow in {expr:?}"))
-    })?;
-    if amount == 0 {
-        return Err(ChunkUploadError::InvalidConfig(
-            "clear.timestamp offset must be greater than zero".to_owned(),
-        ));
-    }
-
-    let unit_lower = unit_str.to_ascii_lowercase();
-    let unit_seconds: u64 = match unit_lower.as_str() {
-        "s" | "sec" | "secs" | "second" | "seconds" => 1,
-        "m" | "min" | "mins" | "minute" | "minutes" => 60,
-        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
-        "d" | "day" | "days" => 86_400,
-        "w" | "week" | "weeks" => 604_800,
-        _ => {
-            return Err(ChunkUploadError::InvalidConfig(format!(
-                "unsupported clear.timestamp unit {unit_str:?}"
-            )));
-        }
-    };
-
-    let total_secs = amount.checked_mul(unit_seconds).ok_or_else(|| {
+    let past_secs = u64::try_from(-net_secs).map_err(|_| {
         ChunkUploadError::InvalidConfig(format!("clear.timestamp duration overflow in {expr:?}"))
     })?;
-
-    Ok(Duration::from_secs(total_secs))
+    Ok(Duration::from_secs(past_secs))
 }

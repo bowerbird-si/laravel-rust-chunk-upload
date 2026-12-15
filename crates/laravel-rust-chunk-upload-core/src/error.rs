@@ -30,7 +30,7 @@ pub enum ChunkUploadError {
 
     /// A numeric value in the `Content-Range` header exceeded the representable range.
     ///
-    /// PHP equivalent: `ContentRangeValueToLargeException` (HTTP 500).
+    /// PHP equivalent: `ContentRangeValueToLargeException`.
     #[error("The content range value is too large")]
     ContentRangeTooLarge,
 
@@ -97,6 +97,10 @@ pub enum ChunkUploadError {
         found: u64,
     },
 
+    /// An upload with this storage key has already been completed and finalized.
+    #[error("Upload has already been completed")]
+    UploadAlreadyCompleted,
+
     /// A storage operation encountered a symbolic link or path outside the chunks root.
     #[error("Unsafe storage path rejected: {0}")]
     UnsafePath(String),
@@ -114,18 +118,39 @@ impl ChunkUploadError {
     pub const fn http_status_code(&self) -> u16 {
         match self {
             Self::MissingFile
+            | Self::ContentRangeTooLarge
             | Self::InvalidContentRange(_)
             | Self::InvalidChunkParameters(_)
             | Self::IdentifierTooLong { .. } => 400,
+            Self::UploadAlreadyCompleted => 409,
             Self::ChunkTooLarge { .. } | Self::TotalSizeExceeded { .. } | Self::ChunkCountExceeded { .. } => {
                 413
             }
-            Self::ContentRangeTooLarge
-            | Self::UploadFailed(_)
+            Self::UploadFailed(_)
             | Self::InvalidConfig(_)
             | Self::MissingChunkFiles { .. }
             | Self::UnsafePath(_)
             | Self::Storage(_) => 500,
+        }
+    }
+
+    /// Returns a client-safe public error message suitable for HTTP responses without exposing
+    /// internal storage paths or backend diagnostics.
+    #[must_use]
+    pub const fn public_message(&self) -> &'static str {
+        match self {
+            Self::MissingFile => "Missing upload file.",
+            Self::ContentRangeTooLarge | Self::InvalidContentRange(_) => "Invalid Content-Range header.",
+            Self::InvalidChunkParameters(_) => "Invalid chunk upload parameters.",
+            Self::IdentifierTooLong { .. } => "Upload identifier is too long.",
+            Self::UploadAlreadyCompleted => "This upload has already been completed.",
+            Self::ChunkTooLarge { .. } => "Uploaded chunk exceeds the maximum allowed chunk size.",
+            Self::TotalSizeExceeded { .. } => "Upload exceeds the maximum allowed total file size.",
+            Self::ChunkCountExceeded { .. } => "Upload exceeds the maximum allowed chunk count.",
+            Self::MissingChunkFiles { .. } => "Upload is missing required chunks.",
+            Self::UploadFailed(_) | Self::InvalidConfig(_) | Self::UnsafePath(_) | Self::Storage(_) => {
+                "Upload processing failed."
+            }
         }
     }
 }

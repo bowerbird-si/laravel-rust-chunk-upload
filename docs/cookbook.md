@@ -2,11 +2,11 @@
 
 Task-oriented recipes for Dropzone parallel uploads, Resumable.js chunk resume probes, Blueimp `Content-Range` uploads, and framework-free local chunk assembly.
 
-## Recipe 1: Dropzone parallel uploads with per-user isolation
+## Recipe 1: Dropzone parallel uploads with authenticated per-user isolation
 
-**Goal:** Accept parallel out-of-order chunks from Dropzone.js on a stateless API route while isolating uploads per authenticated user ID.
+**Goal:** Accept parallel out-of-order chunks from Dropzone.js while isolating uploads per authenticated user and storing finished files at collision-free server-generated paths.
 
-**Setup:** Register `ChunkUploadServiceProvider` and mount `POST /api/uploads/dropzone`.
+**Setup:** Register `ChunkUploadServiceProvider`, protect the route with authentication middleware, and mount `POST /api/uploads/dropzone`.
 
 ```rust
 use laravel::container::Inject;
@@ -15,14 +15,24 @@ use laravel_rust_chunk_upload::{
     DiskChunkStorage, DiskReceiveOutcome, HandlerFactory, LaravelFileReceiver,
     progress_json_response,
 };
+use tracing::error;
+
+fn authenticated_scope(request: &Request) -> laravel::Result<String> {
+    let session = request
+        .session()
+        .map_err(|_| laravel::abort_with(401, "Authentication required."))?;
+    let user_id: String = session
+        .get("auth_user_id")
+        .ok_or_else(|| laravel::abort_with(401, "Authentication required."))?;
+    Ok(format!("user:{user_id}"))
+}
 
 pub async fn upload_dropzone(
     storage: Inject<DiskChunkStorage>,
     factory: Inject<HandlerFactory>,
     request: Request,
 ) -> laravel::Result<Response> {
-    // Replace with your authenticated principal ID from auth middleware.
-    let user_scope = request.header("x-user-id").unwrap_or("anonymous").to_owned();
+    let user_scope = authenticated_scope(&request)?;
 
     let receiver = LaravelFileReceiver::from_request(
         &request,
@@ -31,22 +41,30 @@ pub async fn upload_dropzone(
         (*factory).clone(),
     )
     .await
-    .and_then(|r| r.with_custom_scope(user_scope))
-    .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+    .and_then(|r| r.with_custom_scope(&user_scope))
+    .map_err(|err| {
+        error!(error = %err, "chunk upload receiver failed");
+        laravel::abort_with(err.http_status_code(), err.public_message())
+    })?;
 
     let saved = receiver
         .receive()
         .await
         .and_then(DiskReceiveOutcome::into_saved)
-        .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+        .map_err(|err| {
+            error!(error = %err, "chunk upload save failed");
+            laravel::abort_with(err.http_status_code(), err.public_message())
+        })?;
 
     if let Some(file) = saved.file() {
-        let dest = format!("media/{}", file.safe_client_name());
-        file.move_to(&dest)
-            .await
-            .map_err(|err| laravel::abort_with(500, err.to_string()))?;
+        let dest = format!("media/{}.bin", file.storage_key().as_hex());
+        file.move_to(&dest).await.map_err(|err| {
+            error!(error = %err, "failed to move assembled upload");
+            laravel::abort_with(err.http_status_code(), err.public_message())
+        })?;
         return Ok(Json(serde_json::json!({
             "path": dest,
+            "display_name": file.safe_client_name(),
             "size": file.size(),
         }))
         .into_response());
@@ -56,11 +74,11 @@ pub async fn upload_dropzone(
 }
 ```
 
-**How it works and pitfalls:** Dropzone can deliver chunk `2` before chunk `0`. `DiskChunkStorage` serializes writes per storage key so whichever request supplies the final missing part merges chunks `1..=N` atomically and returns `Some(file)` exactly once. Calling `with_custom_scope` isolates stateless API users even when no session cookie is sent.
+**How it works and pitfalls:** Dropzone can deliver chunk `2` before chunk `0`. `DiskChunkStorage` serializes writes per lock stripe so whichever request supplies the final missing part merges chunks `1..=N` atomically and returns `Some(file)` exactly once. Derive the custom scope from an authenticated server-verified principal (never from a spoofable request header), and use `file.storage_key().as_hex()` for destination paths so two users uploading `report.pdf` never overwrite each other.
 
 ## Recipe 2: Resumable.js or Flow.js with `GET` `testChunks` resume
 
-**Goal:** Support pausing and resuming large uploads by answering `GET` chunk-existence probes before uploading each chunk via `POST`.
+**Goal:** Support pausing and resuming large uploads by answering `GET` chunk-existence probes before uploading each chunk via `POST`, using the same percent-decoded filename and authenticated scope on both methods.
 
 **Setup:** Register both `GET /api/upload` and `POST /api/upload` on the same router.
 
@@ -70,34 +88,32 @@ use laravel::http::{Request, StatusCode};
 use laravel_rust_chunk_upload::{
     DiskChunkStorage, HandlerFactory, LaravelFileReceiver, test_chunk_status_code,
 };
+use tracing::error;
 
 pub async fn test_chunk(
     storage: Inject<DiskChunkStorage>,
     factory: Inject<HandlerFactory>,
     request: Request,
 ) -> laravel::Result<StatusCode> {
-    // Pass the filename parameter sent by Resumable.js or Flow.js.
-    let filename = request
-        .uri()
-        .query()
-        .and_then(|q| {
-            q.split('&').find_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
-                (k == "resumableFilename" || k == "flowFilename").then_some(v)
-            })
-        })
-        .unwrap_or("upload");
+    let user_scope = authenticated_scope(&request)?;
 
-    let (kind, status) =
-        LaravelFileReceiver::test_chunk(&request, filename, &storage, &factory)
-            .await
-            .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+    let (kind, status) = LaravelFileReceiver::test_chunk_from_request(
+        &request,
+        Some(&user_scope),
+        &storage,
+        &factory,
+    )
+    .await
+    .map_err(|err| {
+        error!(error = %err, "chunk probe failed");
+        laravel::abort_with(err.http_status_code(), err.public_message())
+    })?;
 
     Ok(test_chunk_status_code(&kind, status))
 }
 ```
 
-**How it works and pitfalls:** `test_chunk` hashes the same identity tuple as `POST` uploads and checks whether `<index>.part` exists on disk. Ensure the same filename and scoping mode (session cookie or custom scope) apply on both `GET` and `POST`.
+**How it works and pitfalls:** `test_chunk_from_request` reads the percent-decoded `resumableFilename` or `flowFilename` query parameter and applies the same optional custom scope used on `POST`, so filenames containing spaces or punctuation hash identically across `GET` and `POST`.
 
 ## Recipe 3: Blueimp `jQuery-File-Upload` (`Content-Range`)
 
@@ -110,6 +126,7 @@ use laravel_rust_chunk_upload::{
     BlueimpUploadResponse, DiskChunkStorage, DiskReceiveOutcome, HandlerFactory,
     LaravelFileReceiver, progress_json_response,
 };
+use tracing::error;
 
 pub async fn upload_blueimp(
     storage: Inject<DiskChunkStorage>,
@@ -123,28 +140,36 @@ pub async fn upload_blueimp(
         (*factory).clone(),
     )
     .await
-    .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+    .map_err(|err| {
+        error!(error = %err, "chunk upload receiver failed");
+        laravel::abort_with(err.http_status_code(), err.public_message())
+    })?;
 
     let saved = receiver
         .receive()
         .await
         .and_then(DiskReceiveOutcome::into_saved)
-        .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+        .map_err(|err| {
+            error!(error = %err, "chunk upload save failed");
+            laravel::abort_with(err.http_status_code(), err.public_message())
+        })?;
 
     if let Some(file) = saved.file() {
-        let name = file.safe_client_name();
+        let display_name = file.safe_client_name();
         let size = file.size();
-        file.move_to(&format!("uploads/{name}"))
-            .await
-            .map_err(|err| laravel::abort_with(500, err.to_string()))?;
-        return Ok(Json(BlueimpUploadResponse::single(name, size)).into_response());
+        let dest = format!("uploads/{}.bin", file.storage_key().as_hex());
+        file.move_to(&dest).await.map_err(|err| {
+            error!(error = %err, "failed to move assembled upload");
+            laravel::abort_with(err.http_status_code(), err.public_message())
+        })?;
+        return Ok(Json(BlueimpUploadResponse::single(display_name, size)).into_response());
     }
 
     Ok(progress_json_response(&saved).into_response())
 }
 ```
 
-**How it works and pitfalls:** Every chunk's `Content-Range` header is validated strictly: `bytes_start` must equal the bytes already received (rejecting overlapping or gapped ranges with HTTP `400`), and the uploaded byte count must match `bytes_end - bytes_start + 1`.
+**How it works and pitfalls:** Every present `Content-Range` header is validated strictly: malformed or duplicate headers fail closed with HTTP `400`, `bytes_start` must equal the bytes already committed (rejecting overlapping or gapped ranges), and the streamed chunk byte count must match `bytes_end - bytes_start + 1`.
 
 ## Recipe 4: Framework-free chunk assembly with `laravel-rust-chunk-upload-core`
 
@@ -186,4 +211,4 @@ pub fn receive_local_chunks(disk_root: &Path) -> Result<Vec<u8>, ChunkUploadErro
 }
 ```
 
-**How it works and pitfalls:** `LocalChunkStorage` uses both an in-process mutex and an OS advisory file lock per storage key, writes parts via sibling temp files + atomic rename, and refuses symbolic links inside the chunks directory.
+**How it works and pitfalls:** `LocalChunkStorage` uses fixed in-process mutex stripes paired with persistent OS advisory lock files (`<chunks_root>/.locks/stripe-NN.lock`), writes parts via sibling temp files + atomic rename, and refuses symbolic links inside the chunks directory.

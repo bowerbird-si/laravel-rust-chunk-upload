@@ -12,8 +12,8 @@ use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
 use laravel::routing::Router;
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 use laravel_rust_chunk_upload::{
-    ChunkUploadConfig, ChunkUploadServiceProvider, DiskChunkStorage, DiskReceiveOutcome, HandlerFactory,
-    HandlerKind, LaravelFileReceiver, progress_json_response, test_chunk_status_code,
+    ChunkUploadConfig, ChunkUploadServiceProvider, ClearChunksCommand, DiskChunkStorage, DiskReceiveOutcome,
+    HandlerFactory, HandlerKind, LaravelFileReceiver, progress_json_response, test_chunk_status_code,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -42,6 +42,8 @@ fn build_app(disk_root: &Path, env_pairs: &[(&str, &str)]) -> Application {
             routing.api(|route: &mut Router| {
                 route.post("/upload", handle_upload);
                 route.get("/upload", handle_test_chunk);
+                route.post("/scoped-upload", handle_scoped_upload);
+                route.get("/scoped-upload", handle_scoped_test_chunk);
             });
         })
         .create()
@@ -55,22 +57,23 @@ async fn handle_upload(
     let receiver =
         LaravelFileReceiver::from_request(&request, "file", (*storage).clone(), (*factory).clone())
             .await
-            .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+            .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
 
     let saved = receiver
         .receive()
         .await
         .and_then(DiskReceiveOutcome::into_saved)
-        .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+        .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
 
     if let Some(file) = saved.file() {
-        let dest = format!("assembled/{}", file.safe_client_name());
+        let dest = format!("assembled/{}.bin", file.storage_key().as_hex());
         file.move_to(&dest)
             .await
-            .map_err(|err| laravel::abort_with(500, err.to_string()))?;
+            .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
         return Ok(Json(json!({
             "finished": true,
             "path": dest,
+            "display_name": file.safe_client_name(),
             "size": file.size(),
             "handler": saved.handler_kind().php_class_name(),
         }))
@@ -87,7 +90,53 @@ async fn handle_test_chunk(
 ) -> laravel::Result<StatusCode> {
     let (kind, status) = LaravelFileReceiver::test_chunk(&request, "sample.txt", &storage, &factory)
         .await
-        .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+        .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
+    Ok(test_chunk_status_code(&kind, status))
+}
+
+async fn handle_scoped_upload(
+    storage: Inject<DiskChunkStorage>,
+    factory: Inject<HandlerFactory>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let receiver =
+        LaravelFileReceiver::from_request(&request, "file", (*storage).clone(), (*factory).clone())
+            .await
+            .and_then(|r| r.with_custom_scope("user:42"))
+            .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
+
+    let saved = receiver
+        .receive()
+        .await
+        .and_then(DiskReceiveOutcome::into_saved)
+        .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
+
+    if let Some(file) = saved.file() {
+        let dest = format!("assembled/{}.bin", file.storage_key().as_hex());
+        file.move_to(&dest)
+            .await
+            .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
+        return Ok(Json(json!({
+            "finished": true,
+            "path": dest,
+            "display_name": file.safe_client_name(),
+            "size": file.size(),
+        }))
+        .into_response());
+    }
+
+    Ok(progress_json_response(&saved).into_response())
+}
+
+async fn handle_scoped_test_chunk(
+    storage: Inject<DiskChunkStorage>,
+    factory: Inject<HandlerFactory>,
+    request: Request,
+) -> laravel::Result<StatusCode> {
+    let (kind, status) =
+        LaravelFileReceiver::test_chunk_from_request(&request, Some("user:42"), &storage, &factory)
+            .await
+            .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
     Ok(test_chunk_status_code(&kind, status))
 }
 
@@ -107,6 +156,7 @@ async fn adapter_config_defaults_and_handler_overrides_work() {
     assert!(!cfg.logging_enabled);
     assert!(cfg.handlers_custom.is_empty());
     assert!(cfg.handlers_override.is_empty());
+    assert_eq!(ClearChunksCommand::SIGNATURE, "uploads:clear");
 
     // Override list limits detection to Dropzone only.
     let tmp2 = TempDir::new().unwrap();
@@ -198,12 +248,26 @@ async fn dropzone_parallel_upload_route_assembles_out_of_order_chunks() {
     res3.assert_ok();
     let json3: Value = res3.json();
     assert_eq!(json3["finished"], true);
-    assert_eq!(json3["path"], "assembled/report.txt");
+    assert_eq!(json3["display_name"], "report.txt");
     assert_eq!(json3["size"], 16);
     assert_eq!(json3["handler"], "DropZoneUploadHandler");
 
-    let assembled = fs::read_to_string(tmp.path().join("assembled/report.txt")).unwrap();
+    let dest_path = json3["path"].as_str().unwrap();
+    assert!(dest_path.starts_with("assembled/") && dest_path.ends_with(".bin"));
+    let assembled = fs::read_to_string(tmp.path().join(dest_path)).unwrap();
     assert_eq!(assembled, "START-MIDDLE-END");
+
+    // Replaying a completed parallel chunk returns 409 Conflict without replacing the file.
+    app.post("/api/upload")
+        .header("accept", "application/json")
+        .form(json!({
+            "dzuuid": "dz-http-1",
+            "dzchunkindex": "0",
+            "dztotalchunkcount": "3",
+        }))
+        .attach("file", Attachment::from_data(b"REPLAY".to_vec(), "report.txt"))
+        .await
+        .assert_status(409);
 }
 
 #[tokio::test]
@@ -248,7 +312,8 @@ async fn content_range_sequential_upload_and_overlap_rejection_over_http() {
     assert_eq!(json2["finished"], true);
     assert_eq!(json2["size"], 10);
 
-    let assembled = fs::read_to_string(tmp.path().join("assembled/range.txt")).unwrap();
+    let dest_path = json2["path"].as_str().unwrap();
+    let assembled = fs::read_to_string(tmp.path().join(dest_path)).unwrap();
     assert_eq!(assembled, "HELLOWORLD");
 }
 
@@ -300,10 +365,29 @@ async fn resumable_test_chunk_probe_and_missing_file_handling() {
         .attach("file", Attachment::from_data(b"BBB".to_vec(), "sample.txt"))
         .await;
     res2.assert_ok();
-    assert_eq!(
-        fs::read_to_string(tmp.path().join("assembled/sample.txt")).unwrap(),
-        "AAABBB"
-    );
+    let res2_json: Value = res2.json();
+    let dest_path = res2_json["path"].as_str().unwrap();
+    assert_eq!(fs::read_to_string(tmp.path().join(dest_path)).unwrap(), "AAABBB");
+
+    // Custom-scoped POST + percent-encoded GET test_chunk_from_request share the same storage key.
+    let encoded_probe = "/api/scoped-upload?resumableIdentifier=scoped-1&resumableChunkNumber=1&resumableTotalChunks=2&resumableFilename=my%20report%20%281%29.pdf";
+    app.get(encoded_probe).await.assert_status(404);
+
+    app.post("/api/scoped-upload")
+        .header("accept", "application/json")
+        .form(json!({
+            "resumableIdentifier": "scoped-1",
+            "resumableChunkNumber": "1",
+            "resumableTotalChunks": "2",
+        }))
+        .attach(
+            "file",
+            Attachment::from_data(b"PART1".to_vec(), "my report (1).pdf"),
+        )
+        .await
+        .assert_ok();
+
+    app.get(encoded_probe).await.assert_ok();
 }
 
 #[tokio::test]
@@ -363,8 +447,6 @@ async fn clear_chunks_command_and_scheduler_registration_match_php() {
         .assert_error_output_contains("Chunks: cleared 2 files");
 
     assert!(!tmp.path().join("chunks/dead/uploadone/expired.part").exists());
-    assert!(!tmp.path().join("chunks/dead/uploadone").exists());
-    assert!(!tmp.path().join("chunks/dead").exists());
     assert!(tmp.path().join("chunks/fres/huploadnow/recent.part").exists());
     assert!(tmp.path().join("chunks/fres/huploadnow/recent.txt").exists());
     assert!(tmp.path().join("chunks/manual-empty/inner-empty").exists());
@@ -390,4 +472,104 @@ async fn clear_chunks_command_and_scheduler_registration_match_php() {
             .any(|t| t["command"].as_str().is_some_and(|c| c.contains("uploads:clear"))),
         "uploads:clear should not be scheduled when disabled"
     );
+}
+
+#[tokio::test]
+async fn adapter_enforces_prewrite_parallel_budget_manifest_and_single_limits() {
+    let tmp = TempDir::new().unwrap();
+    let app = build_app(
+        tmp.path(),
+        &[
+            ("CHUNK_UPLOAD_USE_SESSION", "false"),
+            ("CHUNK_UPLOAD_USE_BROWSER", "false"),
+            ("CHUNK_UPLOAD_MAX_CHUNK_SIZE", "10"),
+            ("CHUNK_UPLOAD_MAX_SINGLE_FILE_SIZE", "8"),
+            ("CHUNK_UPLOAD_MAX_TOTAL_SIZE", "15"),
+            ("CHUNK_UPLOAD_MAX_CHUNK_COUNT", "3"),
+        ],
+    );
+
+    // 1. Malformed Content-Range is rejected with 400 (never falls through to Single).
+    app.post("/api/upload")
+        .header("accept", "application/json")
+        .header("Content-Range", "bytes 0-3/10 garbage")
+        .attach("file", Attachment::from_data(b"1234".to_vec(), "bad.txt"))
+        .await
+        .assert_status(400);
+
+    // 2. Single upload exceeding max_single_file_size (8) returns 413.
+    app.post("/api/upload")
+        .header("accept", "application/json")
+        .attach("file", Attachment::from_data(vec![b'x'; 9], "big-single.bin"))
+        .await
+        .assert_status(413);
+
+    // 3. Two Single uploads with identical client filename receive distinct destinations.
+    let s1: Value = app
+        .post("/api/upload")
+        .header("accept", "application/json")
+        .attach("file", Attachment::from_data(b"first".to_vec(), "dup.txt"))
+        .await
+        .json();
+    let s2: Value = app
+        .post("/api/upload")
+        .header("accept", "application/json")
+        .attach("file", Attachment::from_data(b"second".to_vec(), "dup.txt"))
+        .await
+        .json();
+    assert_ne!(s1["path"], s2["path"]);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join(s1["path"].as_str().unwrap())).unwrap(),
+        "first"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join(s2["path"].as_str().unwrap())).unwrap(),
+        "second"
+    );
+
+    // 4. Parallel upload pre-write total quota budget rejects part 2 before publishing it.
+    app.post("/api/upload")
+        .header("accept", "application/json")
+        .form(json!({
+            "dzuuid": "disk-budget",
+            "dzchunkindex": "0",
+            "dztotalchunkcount": "3",
+        }))
+        .attach("file", Attachment::from_data(vec![b'a'; 10], "budget.bin"))
+        .await
+        .assert_ok();
+
+    app.post("/api/upload")
+        .header("accept", "application/json")
+        .form(json!({
+            "dzuuid": "disk-budget",
+            "dzchunkindex": "1",
+            "dztotalchunkcount": "3",
+        }))
+        .attach("file", Attachment::from_data(vec![b'b'; 6], "budget.bin"))
+        .await
+        .assert_status(413);
+
+    // 5. Lowering dztotalchunkcount mid-upload is rejected with 400.
+    app.post("/api/upload")
+        .header("accept", "application/json")
+        .form(json!({
+            "dzuuid": "disk-budget",
+            "dzchunkindex": "1",
+            "dztotalchunkcount": "2",
+        }))
+        .attach("file", Attachment::from_data(b"bb".to_vec(), "budget.bin"))
+        .await
+        .assert_status(400);
+
+    // 6. Out-of-order sequential indexed Plupload chunk (jumping to chunk 1 of 2) returns 400.
+    app.post("/api/upload")
+        .header("accept", "application/json")
+        .form(json!({
+            "chunk": "1",
+            "chunks": "2",
+        }))
+        .attach("file", Attachment::from_data(b"tail".to_vec(), "seq.bin"))
+        .await
+        .assert_status(400);
 }

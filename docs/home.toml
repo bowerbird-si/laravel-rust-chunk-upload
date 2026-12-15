@@ -12,7 +12,7 @@ text = "Derives all chunk directories and part paths from a lowercase SHA-256 he
 
 [[feature]]
 title = "Quotas enforced before writing"
-text = "Checks max_chunk_size, max_total_size, max_chunk_count, and max_identifier_bytes before writing bytes or merging parts."
+text = "Checks max_chunk_size, max_single_file_size, max_total_size, max_chunk_count, and max_identifier_bytes before publishing bytes or merging parts."
 
 [[feature]]
 title = "Atomic parallel and sequential merges"
@@ -37,6 +37,7 @@ use laravel_rust_chunk_upload::{
     DiskChunkStorage, DiskReceiveOutcome, HandlerFactory, LaravelFileReceiver,
     progress_json_response,
 };
+use tracing::error;
 
 pub async fn upload_chunk(
     storage: Inject<DiskChunkStorage>,
@@ -50,20 +51,32 @@ pub async fn upload_chunk(
         (*factory).clone(),
     )
     .await
-    .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+    .map_err(|err| {
+        error!(error = %err, "chunk upload receiver failed");
+        laravel::abort_with(err.http_status_code(), err.public_message())
+    })?;
 
     let saved = receiver
         .receive()
         .await
         .and_then(DiskReceiveOutcome::into_saved)
-        .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+        .map_err(|err| {
+            error!(error = %err, "chunk upload save failed");
+            laravel::abort_with(err.http_status_code(), err.public_message())
+        })?;
 
     if let Some(file) = saved.file() {
-        let dest = format!("uploads/{}", file.safe_client_name());
-        file.move_to(&dest)
-            .await
-            .map_err(|err| laravel::abort_with(500, err.to_string()))?;
-        return Ok(Json(serde_json::json!({ "path": dest, "size": file.size() })).into_response());
+        let dest = format!("uploads/{}.bin", file.storage_key().as_hex());
+        file.move_to(&dest).await.map_err(|err| {
+            error!(error = %err, "failed to move assembled upload");
+            laravel::abort_with(err.http_status_code(), err.public_message())
+        })?;
+        return Ok(Json(serde_json::json!({
+            "path": dest,
+            "display_name": file.safe_client_name(),
+            "size": file.size(),
+        }))
+        .into_response());
     }
 
     Ok(progress_json_response(&saved).into_response())
@@ -87,9 +100,9 @@ pub async fn test_chunk(
     request: Request,
 ) -> laravel::Result<StatusCode> {
     let (kind, status) =
-        LaravelFileReceiver::test_chunk(&request, "sample.txt", &storage, &factory)
+        LaravelFileReceiver::test_chunk_from_request(&request, None, &storage, &factory)
             .await
-            .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+            .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
     Ok(test_chunk_status_code(&kind, status))
 }
 """

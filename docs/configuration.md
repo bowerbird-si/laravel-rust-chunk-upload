@@ -20,6 +20,7 @@ Configure chunk storage disks, directory paths, upload quotas, session or browse
 | `handlers_override` | `CHUNK_UPLOAD_HANDLERS_OVERRIDE` | `[]` | `handlers.override` |
 | `max_total_size` | `CHUNK_UPLOAD_MAX_TOTAL_SIZE` | `536870912` (512 MiB) | Rust security quota |
 | `max_chunk_size` | `CHUNK_UPLOAD_MAX_CHUNK_SIZE` | `16777216` (16 MiB) | Rust security quota |
+| `max_single_file_size` | `CHUNK_UPLOAD_MAX_SINGLE_FILE_SIZE` | `16777216` (16 MiB) | Rust security quota |
 | `max_chunk_count` | `CHUNK_UPLOAD_MAX_CHUNK_COUNT` | `10000` | Rust security quota |
 | `max_identifier_bytes` | `CHUNK_UPLOAD_MAX_IDENTIFIER_BYTES` | `256` | Rust security quota |
 | `parallel_merge_wait_ms` | `CHUNK_UPLOAD_PARALLEL_MERGE_WAIT_MS` | `500` | Parallel poll window |
@@ -55,6 +56,6 @@ cargo run -- uploads:clear
 cargo run -- uploads:clear -v
 ```
 
-Supported `clear_timestamp` expressions accept past relative durations such as `"-3 HOURS"`, `"-30 minutes"`, `"-1 day"`, `"-2 weeks"`, or `"45 seconds ago"`.
+Supported `clear_timestamp` expressions accept past relative durations such as `"-3 HOURS"`, `"-30 minutes"`, `"-1 day 2 hours"`, `"-2 weeks"`, or `"45 seconds ago"` (following PHP `strtotime` relative sign rules where unsigned terms are positive). Non-past offsets and calendar strings are rejected.
 
-`uploads:clear` deletes only `.part` files strictly inside `storage_chunks` older than the cutoff timestamp. Newly emptied subdirectories below `storage_chunks` are removed; `storage_chunks` itself, fresh `.part` files, non-`.part` files, and unrelated empty directories remain untouched.
+`uploads:clear` deletes only `.part` files strictly inside `storage_chunks` older than the cutoff timestamp (re-checking modification time under the upload lock stripe) and exits with a non-zero status if any stale file fails to delete. `LocalChunkStorage` removes newly emptied subdirectories below `storage_chunks` via atomic non-recursive `remove_dir`; `DiskChunkStorage` deletes individual stale files without calling recursive `delete_directory`. `storage_chunks` itself, fresh `.part` files, non-`.part` files, and unrelated directories remain untouched.
