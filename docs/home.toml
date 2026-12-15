@@ -1,6 +1,6 @@
 tagline = "Rust port of pion/laravel-chunk-upload: resumable and parallel chunked file uploads for Laravel for Rust."
 lead = "Receives single, sequential, and parallel chunked uploads from Dropzone, Resumable.js, Flow.js, Plupload, Blueimp, simple-uploader, and ng-file-upload with SHA-256 storage key isolation, pre-write quotas, atomic merges, and scheduled uploads:clear cleanup. Verified against 79 PHP-generated fixtures."
-install = "cargo add --git https://github.com/bowerbird-si/laravel-rust-chunk-upload laravel-rust-chunk-upload"
+install = "cargo add laravel-rust-chunk-upload"
 
 [[feature]]
 title = "Seven upload protocols auto-detected"

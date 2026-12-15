@@ -12,13 +12,13 @@ Install `laravel-rust-chunk-upload`, register `ChunkUploadServiceProvider`, and 
 Add the crate to your application:
 
 ```shellscript
-cargo add --git https://github.com/bowerbird-si/laravel-rust-chunk-upload laravel-rust-chunk-upload
+cargo add laravel-rust-chunk-upload
 ```
 
 If you only need framework-free chunk handling without Laravel for Rust:
 
 ```shellscript
-cargo add --git https://github.com/bowerbird-si/laravel-rust-chunk-upload laravel-rust-chunk-upload-core
+cargo add laravel-rust-chunk-upload-core
 ```
 
 ## Register the service provider

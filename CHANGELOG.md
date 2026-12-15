@@ -6,6 +6,11 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-15
+
 ### Added
 
-- The package scaffold.
+- Framework-free core crate (`laravel-rust-chunk-upload-core`) porting `pion/laravel-chunk-upload` v1.6.3 (MIT) with auto-detection for RFC 7233 `Content-Range` (Blueimp), Plupload, Flow.js, Resumable.js, Dropzone.js, `simple-uploader`, `ng-file-upload`, and `Single` fallback, verified against 79 PHP-generated parity fixtures.
+- SHA-256 storage key isolation (`StorageKey`), pre-write upload quotas (`max_chunk_size`, `max_single_file_size`, `max_total_size`, `max_chunk_count`, `max_identifier_bytes`), immutable per-upload manifests, fixed lock stripes (`LOCK_STRIPES = 64`), strict non-overlapping `Content-Range` validation, and bounded stale-chunk cleanup (`LocalChunkStorage`).
+- Laravel for Rust 0.3 adapter crate (`laravel-rust-chunk-upload`) providing `ChunkUploadConfig`, `ChunkUploadServiceProvider`, async `DiskChunkStorage` on any `laravel::storage::Disk`, `LaravelFileReceiver` (including scoped/percent-decoded `test_chunk_from_request` probes), and the scheduled `uploads:clear` console command.
+- Threat model (`design/threat-model.md`), four `libFuzzer` targets with seed corpora (`fuzz/`), and user documentation (`docs/`).
