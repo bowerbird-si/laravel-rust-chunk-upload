@@ -1,0 +1,206 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "content-range-first-chunk",
+      "handler": "ContentRangeUploadHandler",
+      "filename": "sample.bin",
+      "headers": { "Content-Range": "bytes 0-100/1200" },
+      "params": {}
+    },
+    {
+      "id": "content-range-middle-chunk",
+      "handler": "ContentRangeUploadHandler",
+      "filename": "sample.bin",
+      "headers": { "Content-Range": "bytes 101-599/1200" },
+      "params": {}
+    },
+    {
+      "id": "content-range-last-chunk",
+      "handler": "ContentRangeUploadHandler",
+      "filename": "sample.bin",
+      "headers": { "Content-Range": "bytes 1100-1199/1200" },
+      "params": {}
+    },
+    {
+      "id": "content-range-large-32bit-boundary",
+      "handler": "ContentRangeUploadHandler",
+      "filename": "sample.bin",
+      "headers": { "Content-Range": "bytes 100-100/2147483648" },
+      "params": {}
+    },
+    {
+      "id": "content-range-missing-header",
+      "handler": "ContentRangeUploadHandler",
+      "filename": "sample.bin",
+      "headers": {},
+      "params": {}
+    },
+    {
+      "id": "plupload-first-chunk",
+      "handler": "ChunksInRequestUploadHandler",
+      "filename": "sample.bin",
+      "headers": {},
+      "params": { "chunk": "0", "chunks": "5" }
+    },
+    {
+      "id": "plupload-middle-chunk",
+      "handler": "ChunksInRequestUploadHandler",
+      "filename": "sample.bin",
+      "headers": {},
+      "params": { "chunk": "2", "chunks": "5" }
+    },
+    {
+      "id": "plupload-last-chunk",
+      "handler": "ChunksInRequestUploadHandler",
+      "filename": "sample.bin",
+      "headers": {},
+      "params": { "chunk": "4", "chunks": "5" }
+    },
+    {
+      "id": "plupload-single-chunk-not-chunked",
+      "handler": "ChunksInRequestUploadHandler",
+      "filename": "sample.bin",
+      "headers": {},
+      "params": { "chunk": "0", "chunks": "1" }
+    },
+    {
+      "id": "simple-uploader-first-chunk",
+      "handler": "ChunksInRequestSimpleUploadHandler",
+      "filename": "sample.bin",
+      "headers": {},
+      "params": { "chunkNumber": "1", "totalChunks": "4" }
+    },
+    {
+      "id": "simple-uploader-last-chunk",
+      "handler": "ChunksInRequestSimpleUploadHandler",
+      "filename": "sample.bin",
+      "headers": {},
+      "params": { "chunkNumber": "4", "totalChunks": "4" }
+    },
+    {
+      "id": "dropzone-first-chunk",
+      "handler": "DropZoneUploadHandler",
+      "filename": "test",
+      "headers": {},
+      "params": { "dzuuid": "dz-test-uuid", "dzchunkindex": "0", "dztotalchunkcount": "3" }
+    },
+    {
+      "id": "dropzone-last-chunk",
+      "handler": "DropZoneUploadHandler",
+      "filename": "test",
+      "headers": {},
+      "params": { "dzuuid": "dz-test-uuid", "dzchunkindex": "2", "dztotalchunkcount": "3" }
+    },
+    {
+      "id": "dropzone-without-data",
+      "handler": "DropZoneUploadHandler",
+      "filename": "test",
+      "headers": {},
+      "params": {}
+    },
+    {
+      "id": "resumablejs-first-chunk",
+      "handler": "ResumableJSUploadHandler",
+      "filename": "test",
+      "headers": {},
+      "params": { "resumableIdentifier": "res-id-1", "resumableChunkNumber": "1", "resumableTotalChunks": "3" }
+    },
+    {
+      "id": "resumablejs-last-chunk",
+      "handler": "ResumableJSUploadHandler",
+      "filename": "test",
+      "headers": {},
+      "params": { "resumableIdentifier": "res-id-1", "resumableChunkNumber": "3", "resumableTotalChunks": "3" }
+    },
+    {
+      "id": "flowjs-first-chunk",
+      "handler": "FlowJSUploadHandler",
+      "filename": "test",
+      "headers": {},
+      "params": { "flowIdentifier": "test", "flowChunkNumber": "1", "flowTotalChunks": "2" }
+    },
+    {
+      "id": "flowjs-last-chunk",
+      "handler": "FlowJSUploadHandler",
+      "filename": "test",
+      "headers": {},
+      "params": { "flowIdentifier": "test", "flowChunkNumber": "2", "flowTotalChunks": "2" }
+    },
+    {
+      "id": "flowjs-identifier-sanitization-and-truncation",
+      "handler": "FlowJSUploadHandler",
+      "filename": "test",
+      "headers": {},
+      "params": { "flowIdentifier": "abc\u00ADde\u200Df/../x", "flowChunkNumber": "1", "flowTotalChunks": "2" }
+    },
+    {
+      "id": "flowjs-browser-name-scoping",
+      "handler": "FlowJSUploadHandler",
+      "filename": "test",
+      "headers": { "User-Agent": "ExampleBrowser/1.0" },
+      "remote_addr": "192.0.2.10",
+      "use_session": false,
+      "use_browser": true,
+      "params": { "flowIdentifier": "test", "flowChunkNumber": "1", "flowTotalChunks": "2" }
+    },
+    {
+      "id": "flowjs-session-fallback-to-browser",
+      "handler": "FlowJSUploadHandler",
+      "filename": "test",
+      "headers": { "User-Agent": "ExampleBrowser/1.0" },
+      "remote_addr": "192.0.2.10",
+      "use_session": true,
+      "use_browser": false,
+      "session_started": false,
+      "params": { "flowIdentifier": "test", "flowChunkNumber": "1", "flowTotalChunks": "2" }
+    },
+    {
+      "id": "flowjs-session-active-scoping",
+      "handler": "FlowJSUploadHandler",
+      "filename": "test",
+      "headers": { "User-Agent": "ExampleBrowser/1.0" },
+      "remote_addr": "192.0.2.10",
+      "use_session": true,
+      "use_browser": false,
+      "session_started": true,
+      "session_id": "sess-synthetic-0001",
+      "params": { "flowIdentifier": "test", "flowChunkNumber": "1", "flowTotalChunks": "2" }
+    },
+    {
+      "id": "ng-file-upload-first-chunk",
+      "handler": "NgFileUploadHandler",
+      "filename": "sample.bin",
+      "headers": {},
+      "params": { "_chunkNumber": "0", "_totalSize": "5000", "_chunkSize": "500", "_currentChunkSize": "500" }
+    },
+    {
+      "id": "ng-file-upload-middle-chunk",
+      "handler": "NgFileUploadHandler",
+      "filename": "sample.bin",
+      "headers": {},
+      "params": { "_chunkNumber": "1", "_totalSize": "5000", "_chunkSize": "500", "_currentChunkSize": "500" }
+    },
+    {
+      "id": "ng-file-upload-last-chunk",
+      "handler": "NgFileUploadHandler",
+      "filename": "sample.bin",
+      "headers": {},
+      "params": { "_chunkNumber": "9", "_totalSize": "5000", "_chunkSize": "500", "_currentChunkSize": "500" }
+    },
+    {
+      "id": "ng-file-upload-without-chunk",
+      "handler": "NgFileUploadHandler",
+      "filename": "sample.bin",
+      "headers": {},
+      "params": {}
+    },
+    {
+      "id": "single-upload-defaults",
+      "handler": "SingleUploadHandler",
+      "filename": "sample.bin",
+      "headers": {},
+      "params": {}
+    }
+  ]
+}

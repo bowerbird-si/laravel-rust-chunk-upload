@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "cases": [
+    { "id": "storage-shard-short-id", "kind": "storage_paths", "file_id": "abcd" },
+    { "id": "storage-shard-long-id", "kind": "storage_paths", "file_id": "abcdeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" },
+    { "id": "storage-shard-sanitized-chars", "kind": "storage_paths", "file_id": "ab/c:d?e" },
+    {
+      "id": "clear-no-old-files",
+      "kind": "clear_command",
+      "clear_timestamp": "-3 HOURS",
+      "entries": [
+        { "path": "chunks/fres/upload/recent.part", "age_seconds": 60 }
+      ]
+    },
+    {
+      "id": "clear-single-old-file",
+      "kind": "clear_command",
+      "clear_timestamp": "-3 HOURS",
+      "entries": [
+        { "path": "chunks/dead/upload/expired.part", "age_seconds": 14400 }
+      ]
+    },
+    {
+      "id": "clear-mixed-tree-preserves-non-part-and-unrelated-empty-dirs",
+      "kind": "clear_command",
+      "clear_timestamp": "-3 HOURS",
+      "entries": [
+        { "path": "chunks/dead/uploadone/expired.part", "age_seconds": 14400 },
+        { "path": "chunks/fres/huploadnow/recent.part", "age_seconds": 0 },
+        { "path": "chunks/fres/huploadnow/recent.txt", "age_seconds": 0 },
+        { "path": "chunks/manual-empty/inner-empty/", "dir": true },
+        { "path": "chunks/stal/ekeepdir/expired.part", "age_seconds": 14400 },
+        { "path": "chunks/stal/ekeepdir/keep.txt", "age_seconds": 14400 },
+        { "path": "chunks/standalone-empty/", "dir": true }
+      ]
+    }
+  ]
+}

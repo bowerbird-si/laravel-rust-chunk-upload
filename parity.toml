@@ -5,17 +5,28 @@ schema = 1
 [upstream]
 package = "pion/laravel-chunk-upload"
 version = "1.6.3"
-commit = "ad62bc5ec4587f86f0a27edff79e31f8b853b106"     # the full commit SHA of that release
+commit = "ad62bc5ec4587f86f0a27edff79e31f8b853b106"
 license = "MIT"
 url = "https://github.com/pionl/laravel-chunk-upload"
 
 [environment]
 # The normative PHP environment, pinned by digest. Fixtures generated elsewhere are not committed.
-image = "dunglas/frankenphp:1.13.1-php8.4-bookworm@sha256:433c1d21d37e256069cd65fbb475cc0d2f75240e49a20584712bbe155b033814"
-php = "8.4"
+image = "dunglas/frankenphp:1.13.1-php8.5-bookworm@sha256:0e36938ef0ec00d872c1cbadecf3fdcea15e445b9d86e0f2fc8ab07ed17686de"
+php = "8.5"
 
 [environment.packages]
+"illuminate/config" = "v13.46.0"
+"illuminate/console" = "v13.46.0"
+"illuminate/container" = "v13.46.0"
+"illuminate/filesystem" = "v13.46.0"
+"illuminate/http" = "v13.46.0"
+"illuminate/session" = "v13.46.0"
+"illuminate/support" = "v13.46.0"
+"league/flysystem" = "3.36.0"
+"league/flysystem-local" = "3.35.3"
 "pion/laravel-chunk-upload" = "v1.6.3"
+"symfony/console" = "v8.2.1"
+"symfony/http-foundation" = "v8.2.1"
 
 [regenerate]
 setup = "install-php-extensions @composer >/dev/null"
@@ -23,19 +34,359 @@ command = "conformance/generate.sh"
 outputs = ["conformance/fixtures"]
 
 [fixtures]
-count = 0
+count = 79
 source = "self"
 
 [parity]
 level = "partial"
 verified = 2026-12-15
 
-# One row per upstream ability, all `planned` at first. Mark at least one row core = true.
-# A covered ability names specific tests or cases, for example:
-# tests = ["tests/limit.rs::multibyte_ellipsis", "conformance/cases/str.json#limit-multibyte"]
-# See the php-parity skill.
+# ---------------------------------------------------------------------------
+# Configuration defaults (config/chunk-upload.php)
+# ---------------------------------------------------------------------------
+
 [[ability]]
-id = "example"
-upstream = "Replace with the first ability of pion/laravel-chunk-upload"
+id = "config.storage_chunks"
+upstream = "config('chunk-upload.storage.chunks') (default 'chunks')"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/security.rs::rejects_unsafe_chunks_directory_configuration",
+  "conformance/fixtures/config-defaults.json#config-storage-chunks",
+]
+
+[[ability]]
+id = "config.storage_disk"
+upstream = "config('chunk-upload.storage.disk') (default 'local')"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "conformance/fixtures/config-defaults.json#config-storage-disk",
+]
+
+[[ability]]
+id = "config.clear_timestamp"
+upstream = "config('chunk-upload.clear.timestamp') (default '-3 HOURS')"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/security.rs::test_chunk_probe_custom_handler_and_response_helpers",
+  "conformance/fixtures/config-defaults.json#config-clear-timestamp",
+]
+
+[[ability]]
+id = "config.clear_schedule_enabled"
+upstream = "config('chunk-upload.clear.schedule.enabled') (default true)"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "conformance/fixtures/config-defaults.json#config-clear-schedule-enabled",
+]
+
+[[ability]]
+id = "config.clear_schedule_cron"
+upstream = "config('chunk-upload.clear.schedule.cron') (default '25 * * * *')"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "conformance/fixtures/config-defaults.json#config-clear-schedule-cron",
+]
+
+[[ability]]
+id = "config.chunk_name_use_session"
+upstream = "config('chunk-upload.chunk.name.use.session') (default true)"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_behavior_and_scoping_match_php_fixtures",
+  "conformance/fixtures/config-defaults.json#config-chunk-name-use-session",
+]
+
+[[ability]]
+id = "config.chunk_name_use_browser"
+upstream = "config('chunk-upload.chunk.name.use.browser') (default false)"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_behavior_and_scoping_match_php_fixtures",
+  "conformance/fixtures/config-defaults.json#config-chunk-name-use-browser",
+]
+
+[[ability]]
+id = "config.logging_enabled"
+upstream = "config('chunk-upload.logging.enabled') / CHUNK_UPLOAD_LOGGING_ENABLED (default false)"
+status = "covered"
+core = false
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "conformance/fixtures/config-defaults.json#config-logging-enabled",
+]
+
+[[ability]]
+id = "config.handlers_custom"
+upstream = "config('chunk-upload.handlers.custom') (default [])"
+status = "covered"
+core = false
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/security.rs::test_chunk_probe_custom_handler_and_response_helpers",
+  "conformance/fixtures/config-defaults.json#config-handlers-custom",
+]
+
+[[ability]]
+id = "config.handlers_override"
+upstream = "config('chunk-upload.handlers.override') (default [])"
+status = "covered"
+core = false
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_detection_matches_php_fixtures",
+  "conformance/fixtures/config-defaults.json#config-handlers-override",
+]
+
+# ---------------------------------------------------------------------------
+# HandlerFactory & Handlers
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "factory.detect_order"
+upstream = "HandlerFactory::classFromRequest() auto-detection priority order and SingleUploadHandler fallback"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_detection_matches_php_fixtures",
+  "conformance/fixtures/handler-detection.json#detect-priority-content-range-over-plupload",
+  "conformance/fixtures/handler-detection.json#detect-priority-simple-over-ng",
+]
+
+[[ability]]
+id = "factory.custom_and_override"
+upstream = "HandlerFactory::register(), setHandlers(), getHandlers(), and setFallbackHandler()"
+status = "covered"
+core = false
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_detection_matches_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/security.rs::test_chunk_probe_custom_handler_and_response_helpers",
+  "conformance/fixtures/handler-detection.json#detect-custom-fallback",
+  "conformance/fixtures/handler-detection.json#detect-override-handlers",
+]
+
+[[ability]]
+id = "handler.content_range"
+upstream = "ContentRangeUploadHandler (RFC 7233 Content-Range header / Blueimp jQuery-File-Upload)"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_behavior_and_scoping_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/security.rs::rejects_invalid_out_of_range_and_overlapping_content_ranges",
+  "conformance/fixtures/handler-behavior.json#content-range-first-chunk",
+  "conformance/fixtures/handler-behavior.json#content-range-last-chunk",
+]
+
+[[ability]]
+id = "handler.chunks_in_request"
+upstream = "ChunksInRequestUploadHandler (Plupload 0-based chunk / chunks parameters)"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_behavior_and_scoping_match_php_fixtures",
+  "conformance/fixtures/handler-behavior.json#plupload-first-chunk",
+  "conformance/fixtures/handler-behavior.json#plupload-last-chunk",
+]
+
+[[ability]]
+id = "handler.chunks_in_request_simple"
+upstream = "ChunksInRequestSimpleUploadHandler (simple-uploader 1-based chunkNumber / totalChunks)"
+status = "covered"
+core = false
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_behavior_and_scoping_match_php_fixtures",
+  "conformance/fixtures/handler-behavior.json#simple-uploader-first-chunk",
+  "conformance/fixtures/handler-behavior.json#simple-uploader-last-chunk",
+]
+
+[[ability]]
+id = "handler.dropzone"
+upstream = "DropZoneUploadHandler (Dropzone.js dzuuid, dzchunkindex, dztotalchunkcount)"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_behavior_and_scoping_match_php_fixtures",
+  "conformance/fixtures/handler-behavior.json#dropzone-first-chunk",
+  "conformance/fixtures/handler-behavior.json#dropzone-last-chunk",
+]
+
+[[ability]]
+id = "handler.resumable_js"
+upstream = "ResumableJSUploadHandler (Resumable.js resumableIdentifier, resumableChunkNumber, resumableTotalChunks)"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_behavior_and_scoping_match_php_fixtures",
+  "conformance/fixtures/handler-behavior.json#resumablejs-first-chunk",
+  "conformance/fixtures/handler-behavior.json#resumablejs-last-chunk",
+]
+
+[[ability]]
+id = "handler.flow_js"
+upstream = "FlowJSUploadHandler (Flow.js / ng-flow flowIdentifier, flowChunkNumber, flowTotalChunks)"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_behavior_and_scoping_match_php_fixtures",
+  "conformance/fixtures/handler-behavior.json#flowjs-first-chunk",
+  "conformance/fixtures/handler-behavior.json#flowjs-last-chunk",
+]
+
+[[ability]]
+id = "handler.ng_file_upload"
+upstream = "NgFileUploadHandler (ng-file-upload _chunkNumber, _totalSize, _chunkSize, _currentChunkSize)"
+status = "covered"
+core = false
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_behavior_and_scoping_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_detection_matches_php_fixtures",
+  "conformance/fixtures/handler-behavior.json#ng-file-upload-first-chunk",
+  "conformance/fixtures/handler-detection.json#detect-ng-file-upload-current-exceeds-chunk-size-error",
+]
+
+[[ability]]
+id = "handler.single"
+upstream = "SingleUploadHandler fallback for non-chunked uploads"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_behavior_and_scoping_match_php_fixtures",
+  "conformance/fixtures/handler-behavior.json#single-upload-defaults",
+]
+
+# ---------------------------------------------------------------------------
+# Chunk naming and sharded storage layout
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "naming.chunk_file_name"
+upstream = "AbstractHandler::createChunkFileName() builds chunk filenames from handler ID, filename MD5, session/browser scope, and client identifier"
+status = "diverged"
+core = true
+reason = "Storage keys are derived from a lowercase SHA-256 hex digest of the upload identity rather than embedding client-supplied identifiers or session strings in filesystem paths; session-to-browser fallback and per-upload isolation match PHP."
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::handler_behavior_and_scoping_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/security.rs::client_identifiers_and_filenames_never_build_unsafe_paths",
+  "conformance/fixtures/handler-behavior.json#flowjs-session-fallback-to-browser",
+]
+
+[[ability]]
+id = "storage.directory_sharding"
+upstream = "ChunkStorage::directoryForFile() and mergedFilePathForFile() shard upload paths into 4-char and 32-char segments"
+status = "diverged"
+core = true
+reason = "Upload directories and merged .part paths shard the 64-character SHA-256 hex storage key (4/32/28 hex segments) so client strings can never inject traversal segments or invalid path characters."
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::storage_sharding_and_clear_command_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/security.rs::client_identifiers_and_filenames_never_build_unsafe_paths",
+  "conformance/fixtures/storage-and-clear.json#storage-shard-long-id",
+]
+
+# ---------------------------------------------------------------------------
+# FileReceiver and Save flows
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "receiver.file_receiver"
+upstream = "FileReceiver::isUploaded() and receive() dispatch uploads and return false when missing"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::save_flows_match_php_fixtures",
+  "conformance/fixtures/save-flows.json#save-missing-file",
+]
+
+[[ability]]
+id = "save.single"
+upstream = "SingleSave returns finished UploadedFile immediately with 100% progress"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::save_flows_match_php_fixtures",
+  "conformance/fixtures/save-flows.json#save-single-upload",
+]
+
+[[ability]]
+id = "save.sequential_chunk"
+upstream = "ChunkSave + FileMerger append sequential chunks, reset on first chunk, and finalize on last chunk"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::save_flows_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/security.rs::rejects_invalid_out_of_range_and_overlapping_content_ranges",
+  "conformance/fixtures/save-flows.json#save-content-range-sequential",
+  "conformance/fixtures/save-flows.json#save-plupload-sequential-with-restart",
+]
+
+[[ability]]
+id = "save.parallel_chunk"
+upstream = "ParallelSave stores parallel/out-of-order parts, computes floor percentage, sorts numerically, and merges atomically"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::save_flows_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/security.rs::parallel_concurrent_dropzone_upload_merges_atomically_once",
+  "conformance/fixtures/save-flows.json#save-dropzone-parallel-out-of-order",
+  "conformance/fixtures/save-flows.json#save-resumablejs-parallel-ten-chunks-natural-sort",
+  "conformance/fixtures/save-flows.json#save-flowjs-parallel",
+]
+
+[[ability]]
+id = "save.responses"
+upstream = "In-progress JSON response ({done, status}) and JS library response helpers (Resumable/Flow testChunks, Blueimp files)"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/security.rs::test_chunk_probe_custom_handler_and_response_helpers",
+]
+
+# ---------------------------------------------------------------------------
+# Storage cleanup, console command, and service provider
+# ---------------------------------------------------------------------------
+
+[[ability]]
+id = "storage.old_chunk_files"
+upstream = "ChunkStorage::oldChunkFiles() and deleteEmptyDirectories() scan recursively, match .part files older than clear.timestamp, and clean empty parents"
+status = "covered"
+core = true
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::storage_sharding_and_clear_command_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload-core/tests/security.rs::clear_only_deletes_stale_parts_inside_chunks_folder_and_ignores_symlinks",
+  "conformance/fixtures/storage-and-clear.json#clear-mixed-tree-preserves-non-part-and-unrelated-empty-dirs",
+]
+
+[[ability]]
+id = "command.clear_chunks"
+upstream = "ClearChunksCommand (uploads:clear) deletes stale .part files and reports cleared count"
 status = "planned"
 core = true
+
+[[ability]]
+id = "provider.service_provider"
+upstream = "ChunkUploadServiceProvider registers config, ChunkStorage, FileReceiver, uploads:clear command, scheduler task, and handler registry"
+status = "planned"
+core = true
+
+[[ability]]
+id = "provider.publish_config"
+upstream = "ChunkUploadServiceProvider publishes config/chunk-upload.php via vendor:publish"
+status = "diverged"
+core = false
+reason = "Laravel for Rust reads typed ChunkUploadConfig sections from CHUNK_UPLOAD_* environment variables and application code instead of publishing a PHP config file via vendor:publish."
+tests = [
+  "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+]

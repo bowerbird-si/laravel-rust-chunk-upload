@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "save-missing-file",
+      "kind": "missing_file"
+    },
+    {
+      "id": "save-single-upload",
+      "kind": "sequence",
+      "filename": "single.txt",
+      "steps": [
+        { "headers": {}, "params": {}, "body": "hello single upload" }
+      ]
+    },
+    {
+      "id": "save-content-range-sequential",
+      "kind": "sequence",
+      "filename": "range.txt",
+      "steps": [
+        { "headers": { "Content-Range": "bytes 0-4/15" }, "params": {}, "body": "AAAAA" },
+        { "headers": { "Content-Range": "bytes 5-9/15" }, "params": {}, "body": "BBBBB" },
+        { "headers": { "Content-Range": "bytes 10-14/15" }, "params": {}, "body": "CCCCC" }
+      ]
+    },
+    {
+      "id": "save-plupload-sequential-with-restart",
+      "kind": "sequence",
+      "filename": "plupload.txt",
+      "steps": [
+        { "headers": {}, "params": { "chunk": "0", "chunks": "2" }, "body": "STALE" },
+        { "headers": {}, "params": { "chunk": "0", "chunks": "2" }, "body": "FIRST-" },
+        { "headers": {}, "params": { "chunk": "1", "chunks": "2" }, "body": "SECOND" }
+      ]
+    },
+    {
+      "id": "save-simple-uploader-sequential",
+      "kind": "sequence",
+      "filename": "simple.txt",
+      "steps": [
+        { "headers": {}, "params": { "chunkNumber": "1", "totalChunks": "3" }, "body": "one-" },
+        { "headers": {}, "params": { "chunkNumber": "2", "totalChunks": "3" }, "body": "two-" },
+        { "headers": {}, "params": { "chunkNumber": "3", "totalChunks": "3" }, "body": "three" }
+      ]
+    },
+    {
+      "id": "save-ng-file-upload-sequential",
+      "kind": "sequence",
+      "filename": "ng.txt",
+      "steps": [
+        { "headers": {}, "params": { "_chunkNumber": "0", "_totalSize": "10", "_chunkSize": "4", "_currentChunkSize": "4" }, "body": "1234" },
+        { "headers": {}, "params": { "_chunkNumber": "1", "_totalSize": "10", "_chunkSize": "4", "_currentChunkSize": "4" }, "body": "5678" },
+        { "headers": {}, "params": { "_chunkNumber": "2", "_totalSize": "10", "_chunkSize": "4", "_currentChunkSize": "2" }, "body": "90" }
+      ]
+    },
+    {
+      "id": "save-dropzone-parallel-out-of-order",
+      "kind": "sequence",
+      "filename": "dz.txt",
+      "steps": [
+        { "headers": {}, "params": { "dzuuid": "dz-ooo-1", "dzchunkindex": "2", "dztotalchunkcount": "3" }, "body": "-THREE" },
+        { "headers": {}, "params": { "dzuuid": "dz-ooo-1", "dzchunkindex": "0", "dztotalchunkcount": "3" }, "body": "ONE-" },
+        { "headers": {}, "params": { "dzuuid": "dz-ooo-1", "dzchunkindex": "1", "dztotalchunkcount": "3" }, "body": "TWO" }
+      ]
+    },
+    {
+      "id": "save-resumablejs-parallel-ten-chunks-natural-sort",
+      "kind": "sequence",
+      "filename": "res10.txt",
+      "steps": [
+        { "headers": {}, "params": { "resumableIdentifier": "res-10", "resumableChunkNumber": "2", "resumableTotalChunks": "10" }, "body": "[2]" },
+        { "headers": {}, "params": { "resumableIdentifier": "res-10", "resumableChunkNumber": "9", "resumableTotalChunks": "10" }, "body": "[9]" },
+        { "headers": {}, "params": { "resumableIdentifier": "res-10", "resumableChunkNumber": "1", "resumableTotalChunks": "10" }, "body": "[1]" },
+        { "headers": {}, "params": { "resumableIdentifier": "res-10", "resumableChunkNumber": "4", "resumableTotalChunks": "10" }, "body": "[4]" },
+        { "headers": {}, "params": { "resumableIdentifier": "res-10", "resumableChunkNumber": "3", "resumableTotalChunks": "10" }, "body": "[3]" },
+        { "headers": {}, "params": { "resumableIdentifier": "res-10", "resumableChunkNumber": "8", "resumableTotalChunks": "10" }, "body": "[8]" },
+        { "headers": {}, "params": { "resumableIdentifier": "res-10", "resumableChunkNumber": "5", "resumableTotalChunks": "10" }, "body": "[5]" },
+        { "headers": {}, "params": { "resumableIdentifier": "res-10", "resumableChunkNumber": "7", "resumableTotalChunks": "10" }, "body": "[7]" },
+        { "headers": {}, "params": { "resumableIdentifier": "res-10", "resumableChunkNumber": "6", "resumableTotalChunks": "10" }, "body": "[6]" },
+        { "headers": {}, "params": { "resumableIdentifier": "res-10", "resumableChunkNumber": "10", "resumableTotalChunks": "10" }, "body": "[10]" }
+      ]
+    },
+    {
+      "id": "save-flowjs-parallel",
+      "kind": "sequence",
+      "filename": "flow.txt",
+      "steps": [
+        { "headers": {}, "params": { "flowIdentifier": "flow-par-1", "flowChunkNumber": "2", "flowTotalChunks": "3" }, "body": "-MID-" },
+        { "headers": {}, "params": { "flowIdentifier": "flow-par-1", "flowChunkNumber": "1", "flowTotalChunks": "3" }, "body": "START" },
+        { "headers": {}, "params": { "flowIdentifier": "flow-par-1", "flowChunkNumber": "3", "flowTotalChunks": "3" }, "body": "END" }
+      ]
+    }
+  ]
+}

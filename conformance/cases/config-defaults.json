@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "cases": [
+    { "id": "config-storage-chunks", "kind": "config_key", "path": "storage.chunks" },
+    { "id": "config-storage-disk", "kind": "config_key", "path": "storage.disk" },
+    { "id": "config-clear-timestamp", "kind": "config_key", "path": "clear.timestamp" },
+    { "id": "config-clear-schedule-enabled", "kind": "config_key", "path": "clear.schedule.enabled" },
+    { "id": "config-clear-schedule-cron", "kind": "config_key", "path": "clear.schedule.cron" },
+    { "id": "config-chunk-name-use-session", "kind": "config_key", "path": "chunk.name.use.session" },
+    { "id": "config-chunk-name-use-browser", "kind": "config_key", "path": "chunk.name.use.browser" },
+    { "id": "config-logging-enabled", "kind": "config_key", "path": "logging.enabled" },
+    { "id": "config-handlers-custom", "kind": "config_key", "path": "handlers.custom" },
+    { "id": "config-handlers-override", "kind": "config_key", "path": "handlers.override" },
+    { "id": "factory-default-handler-order", "kind": "factory_default_handlers" },
+    { "id": "command-clear-signature", "kind": "command_meta" }
+  ]
+}

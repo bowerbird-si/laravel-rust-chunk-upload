@@ -1,0 +1,28 @@
+[package]
+name = "laravel-rust-chunk-upload-core"
+description = "Rust port of pion/laravel-chunk-upload: framework-free core for resumable and parallel chunked file uploads. Community package, not affiliated with Laravel."
+documentation = "https://docs.rs/laravel-rust-chunk-upload-core"
+readme = "README.md"
+keywords = ["laravel", "chunk-upload", "upload", "resumable", "pion"]
+categories = ["web-programming"]
+include = ["src/**", "README.md", "LICENSE", "NOTICE", "Cargo.toml"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
