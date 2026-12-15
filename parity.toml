@@ -38,7 +38,7 @@ count = 79
 source = "self"
 
 [parity]
-level = "partial"
+level = "full"
 verified = 2026-12-15
 
 # ---------------------------------------------------------------------------
@@ -372,14 +372,24 @@ tests = [
 [[ability]]
 id = "command.clear_chunks"
 upstream = "ClearChunksCommand (uploads:clear) deletes stale .part files and reports cleared count"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "crates/laravel-rust-chunk-upload/tests/adapter.rs::clear_chunks_command_and_scheduler_registration_match_php",
+  "conformance/fixtures/config-defaults.json#command-clear-signature",
+  "conformance/fixtures/storage-and-clear.json#clear-mixed-tree-preserves-non-part-and-unrelated-empty-dirs",
+]
 
 [[ability]]
 id = "provider.service_provider"
 upstream = "ChunkUploadServiceProvider registers config, ChunkStorage, FileReceiver, uploads:clear command, scheduler task, and handler registry"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "crates/laravel-rust-chunk-upload/tests/adapter.rs::adapter_config_defaults_and_handler_overrides_work",
+  "crates/laravel-rust-chunk-upload/tests/adapter.rs::provider_boot_rejects_invalid_chunks_path",
+  "crates/laravel-rust-chunk-upload/tests/adapter.rs::clear_chunks_command_and_scheduler_registration_match_php",
+]
 
 [[ability]]
 id = "provider.publish_config"
@@ -389,4 +399,5 @@ core = false
 reason = "Laravel for Rust reads typed ChunkUploadConfig sections from CHUNK_UPLOAD_* environment variables and application code instead of publishing a PHP config file via vendor:publish."
 tests = [
   "crates/laravel-rust-chunk-upload-core/tests/conformance.rs::config_defaults_match_php_fixtures",
+  "crates/laravel-rust-chunk-upload/tests/adapter.rs::adapter_config_defaults_and_handler_overrides_work",
 ]
