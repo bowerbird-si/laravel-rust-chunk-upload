@@ -52,7 +52,10 @@ pub use naming::{
     UPLOAD_SEGMENT_LENGTH, UPLOAD_SHARD_LENGTH,
 };
 pub use receiver::{FileReceiver, ReceiveOutcome};
-pub use request::{ChunkRequest, UploadPayload, UploadSource, parse_query_pairs, sanitize_display_name};
+pub use request::{
+    ChunkRequest, UploadPayload, UploadSource, parse_query_pairs, parse_query_pairs_bounded,
+    sanitize_display_name,
+};
 pub use response::{BlueimpFileEntry, BlueimpUploadResponse, ChunkProgressResponse, TestChunkStatus};
 pub use save::{AssembledFile, SaveResult, has_contiguous_parts, save_chunk_local};
 pub use storage::{ChunkFileEntry, ClearReport, LocalChunkStorage};

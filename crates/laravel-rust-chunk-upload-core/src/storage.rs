@@ -907,8 +907,9 @@ impl LocalChunkStorage {
             }
         }
 
-        // Best-effort cleanup of stale internal manifest files without modifying `.part` counts.
-        self.clear_stale_manifests_before(cutoff)?;
+        // Reclaim stale internal manifest and abandoned `.tmp` staging files without modifying
+        // `.part` `found`/`deleted` counts, while reporting any deletion failures in `report.failed`.
+        self.clear_stale_internal_files_before(cutoff, &mut report)?;
 
         Ok(report)
     }
@@ -1012,45 +1013,58 @@ impl LocalChunkStorage {
         next_nonce()
     }
 
-    fn clear_stale_manifests_before(&self, cutoff: SystemTime) -> Result<(), ChunkUploadError> {
+    fn clear_stale_internal_files_before(
+        &self,
+        cutoff: SystemTime,
+        report: &mut ClearReport,
+    ) -> Result<(), ChunkUploadError> {
         let root_abs = self.resolve_inside_chunks(&self.chunks_root)?;
         if !root_abs.exists() {
             return Ok(());
         }
-        let mut manifests = Vec::new();
-        self.collect_files_with_suffix(&root_abs, &format!(".{MANIFEST_EXTENSION}"), &mut manifests)?;
-        for entry in manifests {
-            if entry.modified_at >= cutoff {
-                continue;
-            }
-            let stripe = StorageKey::stripe_for_relative_path(&self.chunks_root, &entry.relative_path);
-            let rel = entry.relative_path;
-            let _ = self.with_stripe_lock(stripe, || {
-                let verified = self.resolve_inside_chunks(&rel)?;
-                let meta = match fs::symlink_metadata(&verified) {
-                    Ok(m) => m,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-                    Err(err) => {
-                        return Err(ChunkUploadError::Storage(format!(
-                            "failed to stat stale manifest: {err}"
-                        )));
+        for suffix in [format!(".{MANIFEST_EXTENSION}"), ".tmp".to_owned()] {
+            let mut entries = Vec::new();
+            self.collect_files_with_suffix(&root_abs, &suffix, &mut entries)?;
+            for entry in entries {
+                if entry.modified_at >= cutoff {
+                    continue;
+                }
+                let stripe = StorageKey::stripe_for_relative_path(&self.chunks_root, &entry.relative_path);
+                let rel = entry.relative_path;
+                let res = self.with_stripe_lock(stripe, || {
+                    let verified = self.resolve_inside_chunks(&rel)?;
+                    let meta = match fs::symlink_metadata(&verified) {
+                        Ok(m) => m,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                        Err(err) => {
+                            return Err(ChunkUploadError::Storage(format!(
+                                "failed to stat stale internal file: {err}"
+                            )));
+                        }
+                    };
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        return Err(ChunkUploadError::UnsafePath(
+                            "refused to delete non-regular or symlink internal file".to_owned(),
+                        ));
                     }
-                };
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Ok(());
+                    let modified = meta.modified().map_err(|err| {
+                        ChunkUploadError::Storage(format!("failed to read internal file mtime: {err}"))
+                    })?;
+                    if modified >= cutoff {
+                        return Ok(());
+                    }
+                    fs::remove_file(&verified).map_err(|err| {
+                        ChunkUploadError::Storage(format!("failed to delete stale internal file: {err}"))
+                    })?;
+                    if let Some((parent, _)) = rel.rsplit_once('/') {
+                        let _ = self.delete_empty_directories(parent);
+                    }
+                    Ok(())
+                });
+                if let Err(err) = res {
+                    report.failed.push((rel, err.to_string()));
                 }
-                let Ok(modified) = meta.modified() else {
-                    return Ok(());
-                };
-                if modified >= cutoff {
-                    return Ok(());
-                }
-                let _ = fs::remove_file(&verified);
-                if let Some((parent, _)) = rel.rsplit_once('/') {
-                    let _ = self.delete_empty_directories(parent);
-                }
-                Ok(())
-            });
+            }
         }
         Ok(())
     }

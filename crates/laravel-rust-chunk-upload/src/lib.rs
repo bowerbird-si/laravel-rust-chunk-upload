@@ -38,7 +38,7 @@
 //!         .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
 //!
 //!     if let Some(file) = saved.file() {
-//!         let dest = format!("uploads/{}.bin", file.storage_key().as_hex());
+//!         let dest = format!("uploads/{}.bin", file.completion_id());
 //!         file.move_to(&dest)
 //!             .await
 //!             .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
@@ -91,8 +91,8 @@ pub use laravel_rust_chunk_upload_core::{
     RESUMABLE_TOTAL_CHUNKS_KEY, ReceiveOutcome, SIMPLE_CHUNK_KEY, SIMPLE_TOTAL_CHUNKS_KEY, SaveMode,
     SaveResult, StorageKey, TestChunkStatus, UPLOAD_SEGMENT_LENGTH, UPLOAD_SHARD_LENGTH, UploadManifest,
     UploadPayload, UploadQuotas, UploadSource, build_builtin, builtin_can_be_used, ceil_percentage,
-    floor_percentage, has_contiguous_parts, parse_clear_timestamp, parse_query_pairs, sanitize_display_name,
-    save_chunk_local, validate_chunks_directory,
+    floor_percentage, has_contiguous_parts, parse_clear_timestamp, parse_query_pairs,
+    parse_query_pairs_bounded, sanitize_display_name, save_chunk_local, validate_chunks_directory,
 };
 
 /// Returns the version of this crate.

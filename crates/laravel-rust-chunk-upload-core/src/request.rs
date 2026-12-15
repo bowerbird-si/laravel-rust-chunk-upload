@@ -385,11 +385,66 @@ pub fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Parses an `application/x-www-form-urlencoded` query string while enforcing key-length,
+/// value-length, and pair-count bounds BEFORE decoding and allocating.
+///
+/// Pairs whose key matches `is_priority_key` are still checked against `max_key_bytes` and
+/// decoded up to `max_value_bytes + 1` bytes so callers can reject oversized known parameters
+/// without allocating unbounded memory for arbitrary query data.
+#[must_use]
+pub fn parse_query_pairs_bounded<F>(
+    query: &str,
+    max_pairs: usize,
+    max_key_bytes: usize,
+    max_value_bytes: usize,
+    mut is_priority_key: F,
+) -> Vec<(String, String)>
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut out = Vec::with_capacity(max_pairs.min(64));
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        // Each decoded byte takes at most 3 raw bytes (`%XX`), so skip grossly oversized keys
+        // before decoding.
+        if raw_k.len() > max_key_bytes.saturating_mul(3) {
+            continue;
+        }
+        let k = percent_decode_bounded(raw_k, max_key_bytes.saturating_add(1));
+        if k.len() > max_key_bytes {
+            continue;
+        }
+        let priority = is_priority_key(&k);
+        if !priority && out.len() >= max_pairs {
+            continue;
+        }
+        if !priority && raw_v.len() > max_value_bytes.saturating_mul(3) {
+            continue;
+        }
+        let v = percent_decode_bounded(raw_v, max_value_bytes.saturating_add(1));
+        if !priority && v.len() > max_value_bytes {
+            continue;
+        }
+        out.push((k, v));
+    }
+    out
+}
+
 fn percent_decode(raw: &str) -> String {
+    percent_decode_bounded(raw, usize::MAX)
+}
+
+fn percent_decode_bounded(raw: &str, max_decoded_bytes: usize) -> String {
     let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(bytes.len().min(max_decoded_bytes));
     let mut i = 0;
-    while i < bytes.len() {
+    while i < bytes.len() && out.len() < max_decoded_bytes {
         match bytes[i] {
             b'+' => {
                 out.push(b' ');

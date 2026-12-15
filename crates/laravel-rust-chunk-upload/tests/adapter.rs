@@ -66,7 +66,7 @@ async fn handle_upload(
         .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
 
     if let Some(file) = saved.file() {
-        let dest = format!("assembled/{}.bin", file.storage_key().as_hex());
+        let dest = format!("assembled/{}.bin", file.completion_id());
         file.move_to(&dest)
             .await
             .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
@@ -112,7 +112,7 @@ async fn handle_scoped_upload(
         .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;
 
     if let Some(file) = saved.file() {
-        let dest = format!("assembled/{}.bin", file.storage_key().as_hex());
+        let dest = format!("assembled/{}.bin", file.completion_id());
         file.move_to(&dest)
             .await
             .map_err(|err| laravel::abort_with(err.http_status_code(), err.public_message()))?;

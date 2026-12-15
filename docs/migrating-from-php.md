@@ -67,7 +67,7 @@ pub async fn upload(
         })?;
 
     if let Some(file) = saved.file() {
-        let dest = format!("uploads/{}.bin", file.storage_key().as_hex());
+        let dest = format!("uploads/{}.bin", file.completion_id());
         file.move_to(&dest).await.map_err(|err| {
             error!(error = %err, "failed to move assembled upload");
             laravel::abort_with(err.http_status_code(), err.public_message())
@@ -113,7 +113,8 @@ These match the `diverged` rows in [`parity.toml`](../parity.toml):
 ## Behavioral notes and Rust safeguards
 
 - **Receiver construction:** `ChunkUploadServiceProvider` registers `ChunkUploadConfig`, `HandlerFactory`, `DiskChunkStorage`, `ClearChunksCommand`, and the scheduler task; route handlers construct `LaravelFileReceiver` explicitly per request rather than resolving a request-scoped `FileReceiver` binding from the container.
-- **Relative cleanup timestamps:** `clear_timestamp` accepts explicit past relative expressions (such as `"-3 HOURS"`, `"-1 day 2 hours"`, or `"30 minutes ago"`) and rejects non-past offsets or ambiguous calendar strings.
+- **Custom handlers:** `CHUNK_UPLOAD_HANDLERS_CUSTOM` registers additional built-in handler names by config, while custom `CustomHandlerDetector` implementations are registered programmatically via `HandlerFactory::register_custom`.
+- **Relative cleanup timestamps:** `clear_timestamp` accepts explicit past relative expressions (such as `"-3 HOURS"`, `"-1 day 2 hours"`, or `"1 day 2 hours ago"`) and rejects non-past offsets or ambiguous calendar strings.
 - **Strict `Content-Range` parsing:** Present `Content-Range` headers must strictly match `bytes <start>-<end>/<total>`; malformed, overflowing, or duplicate headers return HTTP `400` rather than falling back to single-file upload.
 - **Pre-write quotas and manifests:** Explicit default quotas (`max_total_size = 512 MiB`, `max_chunk_size = 16 MiB`, `max_single_file_size = 16 MiB`, `max_chunk_count = 10_000`, `max_identifier_bytes = 256`) and immutable per-upload manifests are enforced before publishing chunks or merging.
 - **Generic storage disks:** `DiskChunkStorage` works on any `laravel::storage::Disk` (local, S3, read-through, or `storage::fake()`) and deletes individual stale files during `uploads:clear` without calling recursive `delete_directory`, whereas `LocalChunkStorage` prunes emptied subdirectories via atomic non-recursive `remove_dir`.

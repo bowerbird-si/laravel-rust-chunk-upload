@@ -495,7 +495,7 @@ fn test_chunk_probe_custom_handler_and_response_helpers() {
         .unwrap();
     assert_eq!(detected, HandlerKind::Custom("custom-header".to_owned()));
 
-    // Clear timestamp parser checks (including PHP strtotime multi-clause relative signs)
+    // Clear timestamp parser checks (including PHP strtotime multi-clause relative signs and ago)
     assert_eq!(
         parse_clear_timestamp("-3 HOURS").unwrap(),
         Duration::from_secs(3 * 3600)
@@ -508,6 +508,12 @@ fn test_chunk_probe_custom_handler_and_response_helpers() {
         parse_clear_timestamp("-1 day 2 hours").unwrap(),
         Duration::from_secs(22 * 3600)
     );
+    assert_eq!(
+        parse_clear_timestamp("1 day 2 hours ago").unwrap(),
+        Duration::from_secs(26 * 3600)
+    );
+    // PHP strtotime("-1 day 2 hours ago") evaluates to +22h (future) and must be rejected.
+    assert!(parse_clear_timestamp("-1 day 2 hours ago").is_err());
     assert!(parse_clear_timestamp("-1 hour 2 hours").is_err());
     assert!(parse_clear_timestamp("+1 minute").is_err());
     assert!(parse_clear_timestamp("0 hours").is_err());
@@ -776,6 +782,9 @@ fn sequential_order_content_range_chunk_count_single_isolation_and_flow_timeout_
     let both_cfg = CoreConfig::default()
         .with_use_session_for_name(true)
         .with_use_browser_for_name(true);
+    let sess_only_cfg = CoreConfig::default()
+        .with_use_session_for_name(true)
+        .with_use_browser_for_name(false);
     let req_a = ChunkRequest::new()
         .with_session_id("sess-1")
         .with_remote_addr("10.0.0.1")
@@ -784,10 +793,58 @@ fn sequential_order_content_range_chunk_count_single_isolation_and_flow_timeout_
         .with_session_id("sess-1")
         .with_remote_addr("10.0.0.2")
         .with_header("user-agent", "AgentA");
+    let scope_both_a = NamingScope::resolve(&both_cfg, &req_a);
+    let scope_both_b = NamingScope::resolve(&both_cfg, &req_b);
+    let scope_sess_a = NamingScope::resolve(&sess_only_cfg, &req_a);
+    assert_ne!(scope_both_a, scope_both_b);
+    assert_ne!(scope_both_a, scope_sess_a);
     assert_ne!(
-        NamingScope::resolve(&both_cfg, &req_a),
-        NamingScope::resolve(&both_cfg, &req_b)
+        StorageKey::derive("dz", "doc.pdf", &scope_both_a, Some("u1"), &both_cfg).unwrap(),
+        StorageKey::derive("dz", "doc.pdf", &scope_sess_a, Some("u1"), &sess_only_cfg).unwrap()
     );
+
+    // 7. Malformed Content-Range is rejected even when handlers_override omits ContentRange.
+    let mut override_factory = HandlerFactory::default();
+    override_factory.set_handlers([HandlerKind::DropZone]);
+    let malformed_cr = ChunkRequest::new().with_header("Content-Range", "bytes bad");
+    assert!(matches!(
+        override_factory.detect(&malformed_cr, None),
+        Err(ChunkUploadError::InvalidContentRange(_))
+    ));
+
+    // 8. Repeated first chunk cannot erase an active multi-chunk sequential upload.
+    let seq_cfg = CoreConfig::default().with_use_session_for_name(false);
+    let seq_storage = LocalChunkStorage::new(tmp.path().join("seq-reset"), seq_cfg.clone()).unwrap();
+    for (idx, body) in [(0, b"AAA"), (1, b"BBB")] {
+        let req = ChunkRequest::new()
+            .with_param("chunk", idx.to_string())
+            .with_param("chunks", "3");
+        FileReceiver::new(
+            Some(UploadPayload::from_bytes("multi.bin", body.to_vec())),
+            req,
+            &seq_storage,
+            seq_cfg.clone(),
+            &factory,
+        )
+        .unwrap()
+        .receive()
+        .unwrap();
+    }
+    let replay_first = ChunkRequest::new()
+        .with_param("chunk", "0")
+        .with_param("chunks", "3");
+    assert!(matches!(
+        FileReceiver::new(
+            Some(UploadPayload::from_bytes("multi.bin", b"ZZZ".to_vec())),
+            replay_first,
+            &seq_storage,
+            seq_cfg,
+            &factory,
+        )
+        .unwrap()
+        .receive(),
+        Err(ChunkUploadError::InvalidChunkParameters(_))
+    ));
 
     let plupload_req = ChunkRequest::new()
         .with_param("chunk", "0")

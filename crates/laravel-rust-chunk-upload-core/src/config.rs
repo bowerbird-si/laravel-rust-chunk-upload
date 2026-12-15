@@ -434,16 +434,35 @@ pub fn parse_clear_timestamp(expr: &str) -> Result<Duration, ChunkUploadError> {
     }
 
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let has_trailing_ago = tokens.last().is_some_and(|tok| tok.eq_ignore_ascii_case("ago"));
+    let parse_tokens = if has_trailing_ago {
+        &tokens[..tokens.len().saturating_sub(1)]
+    } else {
+        tokens.as_slice()
+    };
+    if parse_tokens.is_empty() {
+        return Err(ChunkUploadError::InvalidConfig(format!(
+            "unsupported clear.timestamp expression {expr:?}"
+        )));
+    }
+
     let mut i = 0;
     let mut net_secs: i128 = 0;
     let mut clause_count = 0usize;
+    let mut saw_explicit_sign = false;
 
-    while i < tokens.len() {
+    while i < parse_tokens.len() {
+        if parse_tokens[i].eq_ignore_ascii_case("ago") {
+            return Err(ChunkUploadError::InvalidConfig(format!(
+                "clear.timestamp {expr:?} may only use 'ago' at the end of the expression"
+            )));
+        }
+
         // Parse optional detached sign (`- 3 hours` / `+ 2 hours`) or attached sign (`-3 hours` / `+2 hours`).
-        let (explicit_sign, amount_str) = if tokens[i] == "-" || tokens[i] == "+" {
-            let sign = if tokens[i] == "-" { -1_i128 } else { 1_i128 };
+        let (explicit_sign, amount_str) = if parse_tokens[i] == "-" || parse_tokens[i] == "+" {
+            let sign = if parse_tokens[i] == "-" { -1_i128 } else { 1_i128 };
             i += 1;
-            let Some(num_tok) = tokens.get(i) else {
+            let Some(num_tok) = parse_tokens.get(i) else {
                 return Err(ChunkUploadError::InvalidConfig(format!(
                     "unsupported clear.timestamp expression {expr:?}"
                 )));
@@ -454,13 +473,16 @@ pub fn parse_clear_timestamp(expr: &str) -> Result<Duration, ChunkUploadError> {
                 )));
             }
             (Some(sign), *num_tok)
-        } else if let Some(rest) = tokens[i].strip_prefix('-') {
+        } else if let Some(rest) = parse_tokens[i].strip_prefix('-') {
             (Some(-1_i128), rest)
-        } else if let Some(rest) = tokens[i].strip_prefix('+') {
+        } else if let Some(rest) = parse_tokens[i].strip_prefix('+') {
             (Some(1_i128), rest)
         } else {
-            (None, tokens[i])
+            (None, parse_tokens[i])
         };
+        if explicit_sign.is_some() {
+            saw_explicit_sign = true;
+        }
         i += 1;
 
         if amount_str.is_empty() || !amount_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -477,7 +499,7 @@ pub fn parse_clear_timestamp(expr: &str) -> Result<Duration, ChunkUploadError> {
             ));
         }
 
-        let Some(unit_str) = tokens.get(i).copied() else {
+        let Some(unit_str) = parse_tokens.get(i).copied() else {
             return Err(ChunkUploadError::InvalidConfig(format!(
                 "missing time unit in clear.timestamp expression {expr:?}"
             )));
@@ -498,19 +520,7 @@ pub fn parse_clear_timestamp(expr: &str) -> Result<Duration, ChunkUploadError> {
             }
         };
 
-        let has_ago = tokens.get(i).is_some_and(|tok| tok.eq_ignore_ascii_case("ago"));
-        let sign = if has_ago {
-            if explicit_sign.is_some() {
-                return Err(ChunkUploadError::InvalidConfig(format!(
-                    "clear.timestamp {expr:?} has invalid sign with 'ago'"
-                )));
-            }
-            i += 1;
-            -1_i128
-        } else {
-            explicit_sign.unwrap_or(1_i128)
-        };
-
+        let sign = explicit_sign.unwrap_or(1_i128);
         let clause_secs = amount.checked_mul(unit_seconds).ok_or_else(|| {
             ChunkUploadError::InvalidConfig(format!("clear.timestamp duration overflow in {expr:?}"))
         })?;
@@ -521,6 +531,19 @@ pub fn parse_clear_timestamp(expr: &str) -> Result<Duration, ChunkUploadError> {
             ChunkUploadError::InvalidConfig(format!("clear.timestamp duration overflow in {expr:?}"))
         })?;
         clause_count += 1;
+    }
+
+    // Match PHP `strtotime()`: trailing `ago` negates the entire accumulated relative offset
+    // (so `-1 day 2 hours ago` resolves to +22h in the future and is rejected).
+    if has_trailing_ago {
+        if clause_count == 1 && saw_explicit_sign {
+            return Err(ChunkUploadError::InvalidConfig(format!(
+                "clear.timestamp {expr:?} has invalid sign with 'ago'"
+            )));
+        }
+        net_secs = net_secs.checked_neg().ok_or_else(|| {
+            ChunkUploadError::InvalidConfig(format!("clear.timestamp duration overflow in {expr:?}"))
+        })?;
     }
 
     if clause_count == 0 || net_secs >= 0 {

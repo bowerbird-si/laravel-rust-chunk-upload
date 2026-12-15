@@ -89,7 +89,8 @@ impl UploadManifest {
         }
     }
 
-    /// Validates an incoming parallel chunk against this existing manifest.
+    /// Validates an incoming parallel chunk against this existing manifest, binding a late
+    /// `declared_total_bytes` if none was recorded yet.
     ///
     /// # Errors
     ///
@@ -97,7 +98,7 @@ impl UploadManifest {
     /// [`ChunkUploadError::InvalidChunkParameters`] if `total_chunks` or `declared_total_bytes`
     /// conflict with the established upload.
     pub fn validate_parallel_chunk(
-        &self,
+        &mut self,
         total_chunks: u64,
         declared_total_bytes: Option<u64>,
     ) -> Result<(), ChunkUploadError> {
@@ -115,12 +116,16 @@ impl UploadManifest {
                 self.total_chunks
             )));
         }
-        if let (Some(existing), Some(incoming)) = (self.declared_total_bytes, declared_total_bytes)
-            && existing != incoming
-        {
-            return Err(ChunkUploadError::InvalidChunkParameters(format!(
-                "declared total size {incoming} does not match established upload size {existing}"
-            )));
+        match (self.declared_total_bytes, declared_total_bytes) {
+            (Some(existing), Some(incoming)) if existing != incoming => {
+                return Err(ChunkUploadError::InvalidChunkParameters(format!(
+                    "declared total size {incoming} does not match established upload size {existing}"
+                )));
+            }
+            (None, Some(incoming)) => {
+                self.declared_total_bytes = Some(incoming);
+            }
+            _ => {}
         }
         Ok(())
     }

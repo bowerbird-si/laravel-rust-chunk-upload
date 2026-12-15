@@ -63,7 +63,7 @@ async fn upload_chunk(
         })?;
 
     if let Some(file) = saved.file() {
-        let dest = format!("uploads/{}.bin", file.storage_key().as_hex());
+        let dest = format!("uploads/{}.bin", file.completion_id());
         file.move_to(&dest).await.map_err(|err| {
             error!(error = %err, "failed to move assembled upload");
             laravel::abort_with(err.http_status_code(), err.public_message())

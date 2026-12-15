@@ -4,8 +4,8 @@
 //!
 //! Concurrency note: [`DiskChunkStorage`] coordinates concurrent requests within a single process
 //! using fixed-size async lock stripes (`LOCK_STRIPES = 64`). Multi-process deployments sharing a
-//! remote or shared disk must route chunks for the same upload key to one worker or provide
-//! external distributed coordination.
+//! disk must coordinate both HTTP upload workers and any separate `uploads:clear` cleanup process
+//! (sticky HTTP routing alone does not synchronize a separate scheduler or CLI cleanup process).
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,6 +70,7 @@ pub struct StoredUpload {
     disk: Disk,
     disk_name: String,
     storage_key: StorageKey,
+    completion_id: String,
     path: String,
     client_original_name: String,
     client_mime_type: Option<String>,
@@ -89,14 +90,25 @@ impl StoredUpload {
         &self.disk_name
     }
 
-    /// Returns the server-derived SHA-256 [`StorageKey`] for this completed upload.
+    /// Returns the server-derived SHA-256 [`StorageKey`] used to stage this upload.
     ///
-    /// Suitable for building collision-free final storage paths (for example
-    /// `format!("uploads/{}.bin", file.storage_key().as_hex())`) while keeping
-    /// [`safe_client_name`](Self::safe_client_name) strictly for display metadata.
+    /// Note that for chunked uploads this key is deterministic for the upload identity; use
+    /// [`completion_id`](Self::completion_id) when naming permanent destination objects so a
+    /// future upload after cleanup expiration cannot overwrite an earlier completed file.
     #[must_use]
     pub const fn storage_key(&self) -> &StorageKey {
         &self.storage_key
+    }
+
+    /// Returns a fresh, unique 64-character lowercase hex identifier allocated for this specific
+    /// completed upload.
+    ///
+    /// Suitable for building permanent storage destinations (for example
+    /// `format!("uploads/{}.bin", file.completion_id())`) while keeping
+    /// [`safe_client_name`](Self::safe_client_name) strictly for display metadata.
+    #[must_use]
+    pub fn completion_id(&self) -> &str {
+        &self.completion_id
     }
 
     /// Returns the path of the assembled file relative to the disk root.
@@ -437,10 +449,12 @@ impl DiskChunkStorage {
             )));
         }
 
+        let completion_id = allocate_completion_id(&key);
         let stored = StoredUpload {
             disk: self.disk.clone(),
             disk_name: self.disk_name.clone(),
             storage_key: key,
+            completion_id,
             path: merged_path,
             client_original_name: payload.client_original_name().to_owned(),
             client_mime_type: payload.client_mime_type().map(str::to_owned),
@@ -493,8 +507,18 @@ impl DiskChunkStorage {
         self.assert_inside_chunks(&merged_path)?;
         self.assert_inside_chunks(&temp_staging)?;
 
+        let prev_manifest = existing_manifest.clone();
+
         let mut manifest = if let Some(range) = handler.content_range() {
             if range.is_first_chunk() {
+                if let Some(ref existing) = existing_manifest
+                    && existing.received_chunks > 1
+                {
+                    return Err(ChunkUploadError::InvalidContentRange(format!(
+                        "overlapping Content-Range: cannot reset upload after {} committed chunks",
+                        existing.received_chunks
+                    )));
+                }
                 if self.disk.exists(&staging_path).await.map_err(|err| {
                     ChunkUploadError::Storage(format!("failed to check staging file: {err}"))
                 })? {
@@ -528,6 +552,14 @@ impl DiskChunkStorage {
             })?;
 
             if handler.is_first_chunk() {
+                if let Some(ref existing) = existing_manifest
+                    && existing.received_chunks > 1
+                {
+                    return Err(ChunkUploadError::InvalidChunkParameters(format!(
+                        "out-of-order sequential chunk 1: upload already has {} committed chunks",
+                        existing.received_chunks
+                    )));
+                }
                 if self.disk.exists(&staging_path).await.map_err(|err| {
                     ChunkUploadError::Storage(format!("failed to check staging file: {err}"))
                 })? {
@@ -699,23 +731,36 @@ impl DiskChunkStorage {
                 let _ = self.disk.delete(&staging_path).await;
             }
 
+            let completion_id = allocate_completion_id(&key);
             Some(StoredUpload {
                 disk: self.disk.clone(),
                 disk_name: self.disk_name.clone(),
                 storage_key: key,
+                completion_id,
                 path: merged_path,
                 client_original_name: payload.client_original_name().to_owned(),
                 client_mime_type: payload.client_mime_type().map(str::to_owned),
                 size: new_total,
             })
         } else {
+            // Persist the updated manifest first and restore the previous manifest if promoting
+            // `temp_staging` fails, preserving the last committed offset across failures.
+            self.write_manifest(&key, &manifest).await?;
             if let Err(err) = self.disk.move_to(&temp_staging, &staging_path).await {
                 let _ = self.disk.delete(&temp_staging).await;
+                match prev_manifest {
+                    Some(ref prev) => {
+                        let _ = self.write_manifest(&key, prev).await;
+                    }
+                    None => {
+                        let manifest_path = key.manifest_path(&self.chunks_root);
+                        let _ = self.disk.delete(&manifest_path).await;
+                    }
+                }
                 return Err(ChunkUploadError::Storage(format!(
                     "failed to commit sequential staging file: {err}"
                 )));
             }
-            self.write_manifest(&key, &manifest).await?;
             None
         };
 
@@ -758,7 +803,7 @@ impl DiskChunkStorage {
             let _guard = lock.lock().await;
 
             let mut manifest = match self.read_manifest(&key).await? {
-                Some(existing) => {
+                Some(mut existing) => {
                     existing.validate_parallel_chunk(total_chunks, handler.declared_total_size())?;
                     existing
                 }
@@ -778,7 +823,13 @@ impl DiskChunkStorage {
                 }
             };
 
-            let existing_parts = self.list_parallel_parts_with_sizes(&key).await?;
+            let existing_parts = match self.list_parallel_parts_with_sizes(&key).await {
+                Ok(parts) => parts,
+                Err(err) => {
+                    let _ = self.disk.delete(&temp_part).await;
+                    return Err(err);
+                }
+            };
             let stored_total: u64 = existing_parts
                 .iter()
                 .fold(0u64, |acc, (_, _, size)| acc.saturating_add(*size));
@@ -911,8 +962,12 @@ impl DiskChunkStorage {
                         break;
                     }
                     // Roll back the final chunk part so Flow.js / Resumable.js `testChunks` GET
-                    // probes do not deadlock retries after a timeout.
-                    let _ = self.disk.delete(&part_path).await;
+                    // probes do not deadlock retries after a timeout; propagate rollback failures.
+                    self.disk.delete(&part_path).await.map_err(|err| {
+                        ChunkUploadError::Storage(format!(
+                            "failed to roll back timed-out final chunk part: {err}"
+                        ))
+                    })?;
                     return Err(ChunkUploadError::MissingChunkFiles {
                         expected: total_chunks,
                         found: u64::try_from(parts.len()).unwrap_or(u64::MAX),
@@ -1019,10 +1074,12 @@ impl DiskChunkStorage {
             );
         }
 
+        let completion_id = allocate_completion_id(key);
         Ok(StoredUpload {
             disk: self.disk.clone(),
             disk_name: self.disk_name.clone(),
             storage_key: key.clone(),
+            completion_id,
             path: merged_path,
             client_original_name: payload.client_original_name().to_owned(),
             client_mime_type: payload.client_mime_type().map(str::to_owned),
@@ -1293,20 +1350,28 @@ impl DiskChunkStorage {
             }
         }
 
-        // Best-effort cleanup of stale internal manifest files without modifying `.part` counts.
-        let stale_manifests = self
-            .list_stale_with_suffix(&format!(".{MANIFEST_EXTENSION}"), cutoff)
-            .await?;
-        for entry in stale_manifests {
-            let stripe = StorageKey::stripe_for_relative_path(&self.chunks_root, &entry.path);
-            let _guard = async_stripe_lock(stripe).lock().await;
-            if self.assert_inside_chunks(&entry.path).is_err() {
-                continue;
-            }
-            if let Ok(Some(modified)) = self.disk.last_modified(&entry.path).await
-                && modified < cutoff
-            {
-                let _ = self.disk.delete(&entry.path).await;
+        // Reclaim stale internal manifest and abandoned `.tmp` staging files without modifying
+        // `.part` `found`/`deleted` counts, while reporting any recheck/deletion failures.
+        for suffix in [format!(".{MANIFEST_EXTENSION}"), ".tmp".to_owned()] {
+            let stale_internal = self.list_stale_with_suffix(&suffix, cutoff).await?;
+            for entry in stale_internal {
+                let stripe = StorageKey::stripe_for_relative_path(&self.chunks_root, &entry.path);
+                let _guard = async_stripe_lock(stripe).lock().await;
+                if let Err(err) = self.assert_inside_chunks(&entry.path) {
+                    report.failed.push((entry.path, err.to_string()));
+                    continue;
+                }
+                match self.disk.last_modified(&entry.path).await {
+                    Ok(Some(modified)) if modified < cutoff => {
+                        if let Err(err) = self.disk.delete(&entry.path).await {
+                            report.failed.push((entry.path, err.to_string()));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        report.failed.push((entry.path, err.to_string()));
+                    }
+                }
             }
         }
 
@@ -1360,6 +1425,15 @@ impl DiskChunkStorage {
         }
         Ok(())
     }
+}
+
+fn allocate_completion_id(key: &StorageKey) -> String {
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    StorageKey::unique_single(key.as_hex(), next_disk_nonce(), now_nanos)
+        .as_hex()
+        .to_owned()
 }
 
 fn map_remaining_quota_err(

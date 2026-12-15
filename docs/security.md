@@ -32,8 +32,8 @@ Any present `Content-Range` header must match exact `bytes <start>-<end>/<total>
 
 Concurrent requests are serialized on fixed-size lock stripes (`LOCK_STRIPES = 64`), bounding lock memory to a constant across the process lifetime:
 
-- **`LocalChunkStorage`:** pairs each in-process mutex stripe with a persistent OS advisory lock file (`<chunks_root>/.locks/stripe-NN.lock`) that is never unlinked, coordinating across both threads and local processes.
-- **`DiskChunkStorage`:** uses fixed in-process async mutex stripes. For multi-process deployments sharing a disk, route chunks for the same upload key to one worker or provide external distributed coordination.
+- **`LocalChunkStorage`:** pairs each in-process mutex stripe with a persistent OS advisory lock file (`<chunks_root>/.locks/stripe-NN.lock`) that is never unlinked, coordinating across both threads and local processes, with POSIX atomic rename for final installation.
+- **`DiskChunkStorage`:** uses fixed in-process async mutex stripes and delegates final moves to `laravel::storage::Disk::move_to` (atomic rename on local disks; copy-and-delete on object stores). For multi-process deployments sharing a disk, coordinate both HTTP upload workers and any separate `uploads:clear` scheduler or CLI process—sticky HTTP routing alone does not synchronize a separate cleanup process against active uploads.
 
 Under the lock, an immutable upload manifest binds `total_chunks`, `declared_total_bytes`, sequential `next_chunk_index`, and `completed` state. Changing `total_chunks` mid-upload or sending out-of-order sequential chunks returns HTTP `400`, and replaying a completed upload returns HTTP `409 Conflict` without overwriting the already-issued file.
 
@@ -44,7 +44,7 @@ Under the lock, an immutable upload manifest binds `total_chunks`, `declared_tot
 ## What your application must still do
 
 - **Authenticate and authorize uploads:** Protect upload endpoints with auth middleware and per-user rate limits. On stateless API routes, reject unauthenticated callers (`401`) and pass the verified principal ID to `with_custom_scope` on `POST` and `test_chunk_with_scope` / `test_chunk_from_request` on `GET`.
-- **Use server-generated destination paths:** Move finished files to a unique server-derived path (such as `format!("uploads/{}.bin", file.storage_key().as_hex())`) and keep `safe_client_name()` strictly for display metadata so same-named uploads cannot overwrite each other.
+- **Use per-completion destination paths:** Move finished files to a fresh server-allocated path (such as `format!("uploads/{}.bin", file.completion_id())`) and keep `safe_client_name()` strictly for display metadata so neither concurrent users nor later uploads after cleanup expiration overwrite an earlier object.
 - **Return public error messages:** Map `ChunkUploadError` responses with `err.http_status_code()` and `err.public_message()`, keeping detailed `err.to_string()` diagnostics in server logs.
 - **Validate and scan completed files:** Inspect magic bytes and run malware scanning (for example [`laravel-rust-clamav`](https://oss.bowerbird.si/clamav/)) before serving or processing assembled files.
 - **Align HTTP body limits:** Set reverse-proxy and `LimitUploads` body size limits to match `max_chunk_size` / `max_single_file_size`.

@@ -6,10 +6,12 @@ Task-oriented recipes for Dropzone parallel uploads, Resumable.js chunk resume p
 
 **Goal:** Accept parallel out-of-order chunks from Dropzone.js while isolating uploads per authenticated user and storing finished files at collision-free server-generated paths.
 
-**Setup:** Register `ChunkUploadServiceProvider`, protect the route with authentication middleware, and mount `POST /api/uploads/dropzone`.
+**Setup:** Register `ChunkUploadServiceProvider`, configure your `laravel::auth` guard and `Authenticate` middleware, and mount `POST /api/uploads/dropzone`.
 
 ```rust
+use laravel::auth::{Authenticatable, Authenticated, RememberToken};
 use laravel::container::Inject;
+use laravel::hash::PasswordHash;
 use laravel::http::{IntoResponse, Json, Request, Response};
 use laravel_rust_chunk_upload::{
     DiskChunkStorage, DiskReceiveOutcome, HandlerFactory, LaravelFileReceiver,
@@ -17,22 +19,20 @@ use laravel_rust_chunk_upload::{
 };
 use tracing::error;
 
-fn authenticated_scope(request: &Request) -> laravel::Result<String> {
-    let session = request
-        .session()
-        .map_err(|_| laravel::abort_with(401, "Authentication required."))?;
-    let user_id: String = session
-        .get("auth_user_id")
-        .ok_or_else(|| laravel::abort_with(401, "Authentication required."))?;
-    Ok(format!("user:{user_id}"))
+#[derive(Clone, Authenticatable)]
+pub struct AppUser {
+    pub id: i64,
+    pub password: PasswordHash,
+    pub remember_token: Option<RememberToken>,
 }
 
 pub async fn upload_dropzone(
+    user: Authenticated<AppUser>,
     storage: Inject<DiskChunkStorage>,
     factory: Inject<HandlerFactory>,
     request: Request,
 ) -> laravel::Result<Response> {
-    let user_scope = authenticated_scope(&request)?;
+    let user_scope = format!("user:{}", user.auth_id());
 
     let receiver = LaravelFileReceiver::from_request(
         &request,
@@ -57,7 +57,7 @@ pub async fn upload_dropzone(
         })?;
 
     if let Some(file) = saved.file() {
-        let dest = format!("media/{}.bin", file.storage_key().as_hex());
+        let dest = format!("media/{}.bin", file.completion_id());
         file.move_to(&dest).await.map_err(|err| {
             error!(error = %err, "failed to move assembled upload");
             laravel::abort_with(err.http_status_code(), err.public_message())
@@ -74,7 +74,7 @@ pub async fn upload_dropzone(
 }
 ```
 
-**How it works and pitfalls:** Dropzone can deliver chunk `2` before chunk `0`. `DiskChunkStorage` serializes writes per lock stripe so whichever request supplies the final missing part merges chunks `1..=N` atomically and returns `Some(file)` exactly once. Derive the custom scope from an authenticated server-verified principal (never from a spoofable request header), and use `file.storage_key().as_hex()` for destination paths so two users uploading `report.pdf` never overwrite each other.
+**How it works and pitfalls:** Dropzone can deliver chunk `2` before chunk `0`. `DiskChunkStorage` serializes writes per lock stripe so whichever request supplies the final missing part merges chunks `1..=N` and returns `Some(file)` exactly once. Extracting `Authenticated<AppUser>` uses the framework's configured auth guard (rejecting guests automatically), and `file.completion_id()` allocates a fresh unique ID per completed upload so neither concurrent users nor future uploads after cleanup expiration overwrite an earlier object.
 
 ## Recipe 2: Resumable.js or Flow.js with `GET` `testChunks` resume
 
@@ -83,6 +83,7 @@ pub async fn upload_dropzone(
 **Setup:** Register both `GET /api/upload` and `POST /api/upload` on the same router.
 
 ```rust
+use laravel::auth::{Authenticatable, Authenticated};
 use laravel::container::Inject;
 use laravel::http::{Request, StatusCode};
 use laravel_rust_chunk_upload::{
@@ -91,11 +92,12 @@ use laravel_rust_chunk_upload::{
 use tracing::error;
 
 pub async fn test_chunk(
+    user: Authenticated<AppUser>,
     storage: Inject<DiskChunkStorage>,
     factory: Inject<HandlerFactory>,
     request: Request,
 ) -> laravel::Result<StatusCode> {
-    let user_scope = authenticated_scope(&request)?;
+    let user_scope = format!("user:{}", user.auth_id());
 
     let (kind, status) = LaravelFileReceiver::test_chunk_from_request(
         &request,
@@ -157,7 +159,7 @@ pub async fn upload_blueimp(
     if let Some(file) = saved.file() {
         let display_name = file.safe_client_name();
         let size = file.size();
-        let dest = format!("uploads/{}.bin", file.storage_key().as_hex());
+        let dest = format!("uploads/{}.bin", file.completion_id());
         file.move_to(&dest).await.map_err(|err| {
             error!(error = %err, "failed to move assembled upload");
             laravel::abort_with(err.http_status_code(), err.public_message())

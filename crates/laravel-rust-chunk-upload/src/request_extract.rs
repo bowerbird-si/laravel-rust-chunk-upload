@@ -11,11 +11,14 @@ use laravel_rust_chunk_upload_core::{
     FLOW_CHUNK_NUMBER_KEY, FLOW_IDENTIFIER_KEY, FLOW_TOTAL_CHUNKS_KEY, NG_CHUNK_NUMBER_KEY,
     NG_CHUNK_SIZE_KEY, NG_CURRENT_CHUNK_SIZE_KEY, NG_TOTAL_SIZE_KEY, PLUPLOAD_CHUNK_KEY, PLUPLOAD_CHUNKS_KEY,
     RESUMABLE_CHUNK_NUMBER_KEY, RESUMABLE_IDENTIFIER_KEY, RESUMABLE_TOTAL_CHUNKS_KEY, SIMPLE_CHUNK_KEY,
-    SIMPLE_TOTAL_CHUNKS_KEY, UploadPayload, parse_query_pairs,
+    SIMPLE_TOTAL_CHUNKS_KEY, UploadPayload, parse_query_pairs_bounded,
 };
 
 /// Maximum number of scalar request parameters captured from body/query metadata.
 const MAX_CAPTURED_PARAMS: usize = 64;
+
+/// Maximum byte length of any captured parameter name before skipping.
+const MAX_CAPTURED_KEY_BYTES: usize = 128;
 
 /// Maximum byte length of any single captured scalar parameter value before rejecting or skipping.
 const MAX_CAPTURED_VALUE_BYTES: usize = 4096;
@@ -93,9 +96,16 @@ pub(crate) async fn extract_request(
     let value_cap = max_identifier_bytes.max(MAX_CAPTURED_VALUE_BYTES);
     let mut captured_count = 0usize;
 
-    // Parse query parameters from URI (for Resumable.js / Flow.js GET probes and query-string params).
+    // Parse query parameters from URI while enforcing key, value, and count bounds before
+    // decoding or allocating unbounded pairs.
     if let Some(query) = request.uri().query() {
-        for (k, v) in parse_query_pairs(query) {
+        for (k, v) in parse_query_pairs_bounded(
+            query,
+            MAX_CAPTURED_PARAMS,
+            MAX_CAPTURED_KEY_BYTES,
+            value_cap,
+            is_known_chunk_key,
+        ) {
             record_param(
                 &mut chunk_request,
                 k,
@@ -234,6 +244,9 @@ impl ValidationRule for InputCaptureRule {
         };
 
         for (key, value) in field.input {
+            if key.len() > MAX_CAPTURED_KEY_BYTES {
+                continue;
+            }
             match value {
                 InputValue::File(file) => {
                     files.push((key.clone(), file.clone()));

@@ -431,6 +431,14 @@ fn save_sequential(
 
         let mut manifest = if let Some(range) = handler.content_range() {
             if range.is_first_chunk() {
+                if let Some(ref existing) = existing_manifest
+                    && existing.received_chunks > 1
+                {
+                    return Err(ChunkUploadError::InvalidContentRange(format!(
+                        "overlapping Content-Range: cannot reset upload after {} committed chunks",
+                        existing.received_chunks
+                    )));
+                }
                 remove_if_exists(&staging_abs)?;
                 remove_if_exists(&merged_abs)?;
                 UploadManifest::new_sequential_range(range.bytes_total())
@@ -459,6 +467,14 @@ fn save_sequential(
             })?;
 
             if handler.is_first_chunk() {
+                if let Some(ref existing) = existing_manifest
+                    && existing.received_chunks > 1
+                {
+                    return Err(ChunkUploadError::InvalidChunkParameters(format!(
+                        "out-of-order sequential chunk 1: upload already has {} committed chunks",
+                        existing.received_chunks
+                    )));
+                }
                 remove_if_exists(&staging_abs)?;
                 remove_if_exists(&merged_abs)?;
                 UploadManifest::new_sequential_indexed(total_chunks, handler.declared_total_size())
@@ -544,15 +560,19 @@ fn save_sequential(
             ChunkUploadError::Storage(format!("failed to seek sequential staging file: {err}"))
         })?;
 
+        let rollback_staging = |mut file: fs::File| {
+            let _ = file.set_len(current_size);
+            let _ = file.flush();
+            drop(file);
+            if current_size == 0 {
+                let _ = fs::remove_file(&staging_abs);
+            }
+        };
+
         let written = match payload.copy_bounded_to(&mut staging_file, write_cap) {
             Ok(n) => n,
             Err(err) => {
-                let _ = staging_file.set_len(current_size);
-                let _ = staging_file.flush();
-                drop(staging_file);
-                if current_size == 0 {
-                    let _ = fs::remove_file(&staging_abs);
-                }
+                rollback_staging(staging_file);
                 return Err(match err {
                     ChunkUploadError::ChunkTooLarge { actual, .. }
                         if actual <= config.quotas.max_chunk_size =>
@@ -571,41 +591,19 @@ fn save_sequential(
         if let Some(range) = handler.content_range()
             && written != range.expected_chunk_len()
         {
-            let _ = staging_file.set_len(current_size);
-            let _ = staging_file.flush();
-            drop(staging_file);
-            if current_size == 0 {
-                let _ = fs::remove_file(&staging_abs);
-            }
+            rollback_staging(staging_file);
             return Err(ChunkUploadError::InvalidContentRange(format!(
                 "streamed chunk length {written} does not match Content-Range length {}",
                 range.expected_chunk_len()
             )));
         }
 
-        if let Err(err) = staging_file.flush() {
-            let _ = staging_file.set_len(current_size);
-            drop(staging_file);
-            if current_size == 0 {
-                let _ = fs::remove_file(&staging_abs);
-            }
-            return Err(ChunkUploadError::Storage(format!(
-                "failed to flush sequential staging file: {err}"
-            )));
-        }
-        drop(staging_file);
-
         let new_total = current_size.saturating_add(written);
-        manifest.received_chunks = next_received;
-        manifest.bytes_written = new_total;
-        if let Some(current_chunk) = handler.current_chunk() {
-            manifest.next_chunk_index = Some(current_chunk.saturating_add(1));
-        }
-
         if is_last {
             if let Some(range) = handler.content_range()
                 && new_total != range.bytes_total()
             {
+                rollback_staging(staging_file);
                 return Err(ChunkUploadError::InvalidContentRange(format!(
                     "assembled size {new_total} does not match Content-Range total {}",
                     range.bytes_total()
@@ -615,11 +613,28 @@ fn save_sequential(
                 && let Some(expected_total) = manifest.declared_total_bytes
                 && new_total != expected_total
             {
+                rollback_staging(staging_file);
                 return Err(ChunkUploadError::InvalidChunkParameters(format!(
                     "assembled size {new_total} does not match declared total size {expected_total}"
                 )));
             }
+        }
 
+        if let Err(err) = staging_file.flush() {
+            rollback_staging(staging_file);
+            return Err(ChunkUploadError::Storage(format!(
+                "failed to flush sequential staging file: {err}"
+            )));
+        }
+
+        manifest.received_chunks = next_received;
+        manifest.bytes_written = new_total;
+        if let Some(current_chunk) = handler.current_chunk() {
+            manifest.next_chunk_index = Some(current_chunk.saturating_add(1));
+        }
+
+        if is_last {
+            drop(staging_file);
             if let Ok(meta) = fs::symlink_metadata(&merged_abs)
                 && meta.file_type().is_symlink()
             {
@@ -643,7 +658,11 @@ fn save_sequential(
                 new_total,
             ));
         } else {
-            storage.write_manifest_atomic(&key, &manifest)?;
+            if let Err(err) = storage.write_manifest_atomic(&key, &manifest) {
+                rollback_staging(staging_file);
+                return Err(err);
+            }
+            drop(staging_file);
         }
 
         Ok(())
@@ -684,7 +703,7 @@ fn save_parallel(
 
     let need_poll = storage.with_upload_lock(&key, || {
         let mut manifest = match storage.read_manifest(&key)? {
-            Some(existing) => {
+            Some(mut existing) => {
                 existing.validate_parallel_chunk(total_chunks, handler.declared_total_size())?;
                 existing
             }
@@ -699,7 +718,13 @@ fn save_parallel(
         let (temp_abs, incoming_written) =
             storage.stage_payload_temp(&temp_rel, &payload, config.quotas.max_chunk_size)?;
 
-        let existing_parts = storage.list_parallel_parts(&key)?;
+        let existing_parts = match storage.list_parallel_parts(&key) {
+            Ok(parts) => parts,
+            Err(err) => {
+                let _ = fs::remove_file(&temp_abs);
+                return Err(err);
+            }
+        };
         let stored_total: u64 = existing_parts
             .iter()
             .fold(0u64, |acc, (_, len)| acc.saturating_add(*len));
@@ -846,9 +871,8 @@ fn save_parallel(
                         return Ok(None);
                     }
                     let found = u64::try_from(parts.len()).unwrap_or(u64::MAX);
-                    if let Ok(part_abs) = storage.resolve_inside_chunks(&part_rel) {
-                        let _ = remove_if_exists(&part_abs);
-                    }
+                    let part_abs = storage.resolve_inside_chunks(&part_rel)?;
+                    remove_if_exists(&part_abs)?;
                     Ok(Some(found))
                 })?;
 

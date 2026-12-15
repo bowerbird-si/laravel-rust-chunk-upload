@@ -131,7 +131,7 @@ tests = [
 
 [[ability]]
 id = "config.handlers_custom"
-upstream = "config('chunk-upload.handlers.custom') (default [])"
+upstream = "config('chunk-upload.handlers.custom') (default []; built-in names via env/config, CustomHandlerDetector via HandlerFactory::register_custom)"
 status = "covered"
 core = false
 tests = [

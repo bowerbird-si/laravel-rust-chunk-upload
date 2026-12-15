@@ -764,6 +764,12 @@ impl HandlerFactory {
         request: &ChunkRequest,
         fallback_override: Option<HandlerKind>,
     ) -> Result<HandlerKind, ChunkUploadError> {
+        // Always validate any present `Content-Range` header before handler selection so even an
+        // override list that omits `ContentRange` fails closed on malformed or overflowing headers.
+        if let Some(header) = request.header(CONTENT_RANGE_HEADER) {
+            let _ = ContentRange::parse(header)?;
+        }
+
         for entry in &self.handlers {
             match entry {
                 HandlerEntry::Builtin(kind) => {

@@ -109,19 +109,24 @@ residual risks for `laravel-rust-chunk-upload-core` and `laravel-rust-chunk-uplo
     races across local processes.
   - `DiskChunkStorage` uses fixed in-process async mutex stripes. **Deployment requirement:**
     `DiskChunkStorage` coordinates concurrent requests within a single process; multi-process
-    deployments sharing a disk must either use sticky routing per upload/user or provide external
-    distributed locking.
+    deployments sharing a disk must coordinate **both** HTTP upload workers and any separate
+    `uploads:clear` scheduler or CLI process (sticky HTTP routing alone does not synchronize a
+    separate cleanup process against in-flight writes).
   - Under the lock, an immutable `UploadManifest` binds `mode`, `total_chunks`,
     `declared_total_bytes`, `next_chunk_index` (for sequential indexed uploads), and `completed`.
-    - Lowering or changing `total_chunks` or `declared_total_bytes` mid-upload is rejected (400).
-    - Out-of-order sequential indexed chunks are rejected (400).
+    - Lowering or changing `total_chunks` or `declared_total_bytes` mid-upload is rejected (400),
+      and late `declared_total_bytes` declarations on parallel uploads are bound and verified.
+    - Out-of-order sequential indexed chunks and repeated first chunks after 2+ committed
+      sequential chunks are rejected (400).
     - Replaying any chunk after completion returns `UploadAlreadyCompleted` (HTTP 409) without
       overwriting the already-issued file.
   - On Flow.js / Resumable.js final-chunk poll timeout, the final part is rolled back under lock
-    before returning `MissingChunkFiles` so `testChunks` GET probes do not deadlock retries.
+    (propagating rollback failures) before returning `MissingChunkFiles` so `testChunks` GET
+    probes do not deadlock retries.
   - Final assembly verifies contiguous parts `1..=N`, verifies total bytes match
-    `declared_total_bytes` when declared, streams in numeric order into a sibling temporary file,
-    and renames atomically into place.
+    `declared_total_bytes` when declared, and streams in numeric order into a temporary file
+    before promoting it (`LocalChunkStorage` uses POSIX atomic rename; `DiskChunkStorage` uses
+    `Disk::move_to`, which may copy-and-delete on object stores).
 - **Verification:** Multi-threaded concurrency tests, manifest tamper tests, replay tests,
   out-of-order sequential tests, and Flow.js timeout rollback tests.
 
@@ -136,8 +141,9 @@ residual risks for `laravel-rust-chunk-upload-core` and `laravel-rust-chunk-uplo
   - Stateless API endpoints can pass an authenticated principal scope to both
     `LaravelFileReceiver::with_custom_scope(...)` on `POST` and
     `LaravelFileReceiver::test_chunk_with_scope(...)` / `test_chunk_from_request(...)` on `GET`.
-  - `StoredUpload::storage_key()` provides a server-generated 64-char hex identifier for final
-    destinations so same-named uploads from different users never overwrite each other.
+  - `StoredUpload::completion_id()` allocates a fresh unique 64-char hex identifier per
+    completed upload for permanent destinations so neither concurrent users nor future uploads
+    after cleanup expiration overwrite an earlier completed object.
   - `ChunkUploadError::public_message()` provides client-safe HTTP messages so internal storage
     paths and backend errors stay in server logs.
 
@@ -154,9 +160,10 @@ residual risks for `laravel-rust-chunk-upload-core` and `laravel-rust-chunk-uplo
     deleting it.
   - `LocalChunkStorage` uses atomic non-recursive `fs::remove_dir` for empty subdirectories
     strictly below `chunks_root` (never removing `.locks` or `chunks_root` itself).
-  - `DiskChunkStorage` deletes only individual verified `.part` (and stale internal
-    `.chunk-upload-meta`) files and never calls recursive `Disk::delete_directory`.
-  - `ClearChunksCommand` exits with a non-zero error status if any stale file fails to delete.
+  - `DiskChunkStorage` deletes only individual verified `.part`, stale `.chunk-upload-meta`, and
+    abandoned `.tmp` files and never calls recursive `Disk::delete_directory`.
+  - Both cleaners record any manifest or temp-file deletion failure in `ClearReport::failed`, and
+    `ClearChunksCommand` exits with a non-zero error status if any deletion fails.
 
 ## Fuzzing coverage
 
@@ -172,9 +179,10 @@ Four `libFuzzer` targets live under `fuzz/` covering every parser of untrusted i
 - **Authentication and authorization:** Applications must protect upload routes with auth
   middleware, reject unauthenticated requests when using custom scopes, and apply per-user rate
   limiting.
-- **Multi-process shared disk deployments:** When running multiple worker processes against a
-  shared `laravel::storage::Disk`, route chunks for an upload to one worker or add external
-  locking.
+- **Multi-process shared disk deployments:** When running multiple worker processes (or a
+  separate `uploads:clear` scheduler/CLI process) against a shared `laravel::storage::Disk`,
+  coordinate both uploads and cleanup with external locking or run cleanup in the same coordinated
+  process.
 - **Content inspection and malware scanning:** Assembled files contain arbitrary client bytes.
   Validate MIME types/magic bytes and scan uploads (for example with `laravel-rust-clamav`) before
   serving or processing them.

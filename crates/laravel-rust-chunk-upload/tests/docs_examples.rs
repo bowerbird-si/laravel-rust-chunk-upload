@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::time::SystemTime;
 
+use laravel::auth::{Authenticatable, Authenticated, RememberToken};
 use laravel::container::Inject;
+use laravel::hash::PasswordHash;
 use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
 use laravel_rust_chunk_upload::{
     BlueimpUploadResponse, ChunkRequest, ChunkUploadError, CoreConfig, DiskChunkStorage, DiskReceiveOutcome,
@@ -13,23 +15,22 @@ use laravel_rust_chunk_upload::{
 use tempfile::TempDir;
 use tracing::error;
 
-fn authenticated_scope(request: &Request) -> laravel::Result<String> {
-    let session = request
-        .session()
-        .map_err(|_| laravel::abort_with(401, "Authentication required."))?;
-    let user_id: String = session
-        .get("auth_user_id")
-        .ok_or_else(|| laravel::abort_with(401, "Authentication required."))?;
-    Ok(format!("user:{user_id}"))
+#[allow(dead_code)]
+#[derive(Clone, Authenticatable)]
+struct AppUser {
+    id: i64,
+    password: PasswordHash,
+    remember_token: Option<RememberToken>,
 }
 
 #[allow(dead_code)]
 async fn cookbook_dropzone(
+    user: Authenticated<AppUser>,
     storage: Inject<DiskChunkStorage>,
     factory: Inject<HandlerFactory>,
     request: Request,
 ) -> laravel::Result<Response> {
-    let user_scope = authenticated_scope(&request)?;
+    let user_scope = format!("user:{}", user.auth_id());
 
     let receiver =
         LaravelFileReceiver::from_request(&request, "file", (*storage).clone(), (*factory).clone())
@@ -50,7 +51,7 @@ async fn cookbook_dropzone(
         })?;
 
     if let Some(file) = saved.file() {
-        let dest = format!("media/{}.bin", file.storage_key().as_hex());
+        let dest = format!("media/{}.bin", file.completion_id());
         file.move_to(&dest).await.map_err(|err| {
             error!(error = %err, "failed to move assembled upload");
             laravel::abort_with(err.http_status_code(), err.public_message())
@@ -68,11 +69,12 @@ async fn cookbook_dropzone(
 
 #[allow(dead_code)]
 async fn cookbook_test_chunk(
+    user: Authenticated<AppUser>,
     storage: Inject<DiskChunkStorage>,
     factory: Inject<HandlerFactory>,
     request: Request,
 ) -> laravel::Result<StatusCode> {
-    let user_scope = authenticated_scope(&request)?;
+    let user_scope = format!("user:{}", user.auth_id());
 
     let (kind, status) =
         LaravelFileReceiver::test_chunk_from_request(&request, Some(&user_scope), &storage, &factory)
@@ -111,7 +113,7 @@ async fn cookbook_blueimp(
     if let Some(file) = saved.file() {
         let display_name = file.safe_client_name();
         let size = file.size();
-        let dest = format!("uploads/{}.bin", file.storage_key().as_hex());
+        let dest = format!("uploads/{}.bin", file.completion_id());
         file.move_to(&dest).await.map_err(|err| {
             error!(error = %err, "failed to move assembled upload");
             laravel::abort_with(err.http_status_code(), err.public_message())
