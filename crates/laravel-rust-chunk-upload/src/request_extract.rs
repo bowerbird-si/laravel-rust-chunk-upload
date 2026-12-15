@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use laravel::http::{Request, UploadedFile};
-use laravel::validation::{Field, InputValue, Rule, RuleError, Validate, ValidatesRequest, ValidationRule};
+use laravel::validation::{Field, Rule, RuleError, Validate, ValidatesRequest, ValidationRule};
 use laravel_rust_chunk_upload_core::{
     ChunkRequest, ChunkUploadError, DROPZONE_BYTE_OFFSET_KEY, DROPZONE_CHUNK_INDEX_KEY,
     DROPZONE_CHUNK_SIZE_KEY, DROPZONE_TOTAL_CHUNKS_KEY, DROPZONE_TOTAL_FILE_SIZE_KEY, DROPZONE_UUID_KEY,
@@ -247,57 +247,50 @@ impl ValidationRule for InputCaptureRule {
             if key.len() > MAX_CAPTURED_KEY_BYTES {
                 continue;
             }
-            match value {
-                InputValue::File(file) => {
-                    files.push((key.clone(), file.clone()));
+            if let Some(file) = value.as_file() {
+                files.push((key.clone(), file.clone()));
+            } else if let Some(s) = value.as_str() {
+                if is_identifier_key(key) && s.len() > self.max_identifier_bytes {
+                    let mut err_slot = match self.error.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    *err_slot = Some(ChunkUploadError::IdentifierTooLong {
+                        actual: s.len(),
+                        max: self.max_identifier_bytes,
+                    });
+                    return Ok(());
                 }
-                InputValue::String(s) => {
-                    if is_identifier_key(key) && s.len() > self.max_identifier_bytes {
+                if s.len() > self.value_cap {
+                    if is_known_chunk_key(key) {
                         let mut err_slot = match self.error.lock() {
                             Ok(g) => g,
                             Err(p) => p.into_inner(),
                         };
-                        *err_slot = Some(ChunkUploadError::IdentifierTooLong {
-                            actual: s.len(),
-                            max: self.max_identifier_bytes,
-                        });
+                        *err_slot = Some(ChunkUploadError::InvalidChunkParameters(format!(
+                            "parameter {key:?} exceeds maximum allowed length"
+                        )));
                         return Ok(());
                     }
-                    if s.len() > self.value_cap {
-                        if is_known_chunk_key(key) {
-                            let mut err_slot = match self.error.lock() {
-                                Ok(g) => g,
-                                Err(p) => p.into_inner(),
-                            };
-                            *err_slot = Some(ChunkUploadError::InvalidChunkParameters(format!(
-                                "parameter {key:?} exceeds maximum allowed length"
-                            )));
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    if is_known_chunk_key(key) || params.len() < MAX_CAPTURED_PARAMS {
-                        params.insert(key.clone(), s.clone());
+                    continue;
+                }
+                if is_known_chunk_key(key) || params.len() < MAX_CAPTURED_PARAMS {
+                    params.insert(key.clone(), s.to_owned());
+                }
+            } else if let Some(n) = value.as_number() {
+                if is_known_chunk_key(key) || params.len() < MAX_CAPTURED_PARAMS {
+                    params.insert(key.clone(), n.as_str().to_owned());
+                }
+            } else if let Some(b) = value.as_bool() {
+                if is_known_chunk_key(key) || params.len() < MAX_CAPTURED_PARAMS {
+                    params.insert(key.clone(), if b { "1".to_owned() } else { "0".to_owned() });
+                }
+            } else if let Some(items) = value.as_array() {
+                for item in items {
+                    if let Some(file) = item.as_file() {
+                        files.push((key.clone(), file.clone()));
                     }
                 }
-                InputValue::Number(n) => {
-                    if is_known_chunk_key(key) || params.len() < MAX_CAPTURED_PARAMS {
-                        params.insert(key.clone(), n.as_str().to_owned());
-                    }
-                }
-                InputValue::Bool(b) => {
-                    if is_known_chunk_key(key) || params.len() < MAX_CAPTURED_PARAMS {
-                        params.insert(key.clone(), if *b { "1".to_owned() } else { "0".to_owned() });
-                    }
-                }
-                InputValue::Array(items) => {
-                    for item in items {
-                        if let InputValue::File(file) = item {
-                            files.push((key.clone(), file.clone()));
-                        }
-                    }
-                }
-                InputValue::Null | InputValue::Object(_) => {}
             }
         }
         Ok(())
