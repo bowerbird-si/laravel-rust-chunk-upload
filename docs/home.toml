@@ -1,0 +1,126 @@
+tagline = "Rust port of pion/laravel-chunk-upload: resumable and parallel chunked file uploads for Laravel for Rust."
+lead = "Receives single, sequential, and parallel chunked uploads from Dropzone, Resumable.js, Flow.js, Plupload, Blueimp, simple-uploader, and ng-file-upload with SHA-256 storage key isolation, pre-write quotas, atomic merges, and scheduled uploads:clear cleanup. Verified against 79 PHP-generated fixtures."
+install = "cargo add --git https://github.com/bowerbird-si/laravel-rust-chunk-upload laravel-rust-chunk-upload"
+
+[[feature]]
+title = "Seven upload protocols auto-detected"
+text = "Detects RFC 7233 Content-Range (Blueimp), Plupload, Flow.js, Resumable.js, Dropzone.js, simple-uploader, and ng-file-upload, falling back to single-file uploads."
+
+[[feature]]
+title = "SHA-256 storage key isolation"
+text = "Derives all chunk directories and part paths from a lowercase SHA-256 hex digest so client identifiers and filenames never build filesystem paths."
+
+[[feature]]
+title = "Quotas enforced before writing"
+text = "Checks max_chunk_size, max_total_size, max_chunk_count, and max_identifier_bytes before writing bytes or merging parts."
+
+[[feature]]
+title = "Atomic parallel and sequential merges"
+text = "Serializes concurrent chunk writes per upload key, sorts parallel parts numerically, and installs merged files atomically without buffering whole uploads in RAM."
+
+[[feature]]
+title = "Framework disk and scheduler integration"
+text = "Works on any laravel::storage::Disk (local, S3, read-through, or fake) and registers the uploads:clear command on the hourly scheduler."
+
+[[feature]]
+title = "Framework-free core crate"
+text = "Use laravel-rust-chunk-upload-core directly in any Rust service or CLI without pulling in Laravel for Rust."
+
+[[example]]
+title = "Handle chunked uploads in a Laravel route"
+text = "Register ChunkUploadServiceProvider and use LaravelFileReceiver to accept any supported frontend uploader."
+lang = "rust"
+code = """
+use laravel::container::Inject;
+use laravel::http::{IntoResponse, Json, Request, Response};
+use laravel_rust_chunk_upload::{
+    DiskChunkStorage, DiskReceiveOutcome, HandlerFactory, LaravelFileReceiver,
+    progress_json_response,
+};
+
+pub async fn upload_chunk(
+    storage: Inject<DiskChunkStorage>,
+    factory: Inject<HandlerFactory>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let receiver = LaravelFileReceiver::from_request(
+        &request,
+        "file",
+        (*storage).clone(),
+        (*factory).clone(),
+    )
+    .await
+    .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+
+    let saved = receiver
+        .receive()
+        .await
+        .and_then(DiskReceiveOutcome::into_saved)
+        .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+
+    if let Some(file) = saved.file() {
+        let dest = format!("uploads/{}", file.safe_client_name());
+        file.move_to(&dest)
+            .await
+            .map_err(|err| laravel::abort_with(500, err.to_string()))?;
+        return Ok(Json(serde_json::json!({ "path": dest, "size": file.size() })).into_response());
+    }
+
+    Ok(progress_json_response(&saved).into_response())
+}
+"""
+
+[[example]]
+title = "Answer Resumable.js or Flow.js GET probes"
+text = "Check whether a chunk already exists before the browser uploads it again."
+lang = "rust"
+code = """
+use laravel::container::Inject;
+use laravel::http::{Request, StatusCode};
+use laravel_rust_chunk_upload::{
+    DiskChunkStorage, HandlerFactory, LaravelFileReceiver, test_chunk_status_code,
+};
+
+pub async fn test_chunk(
+    storage: Inject<DiskChunkStorage>,
+    factory: Inject<HandlerFactory>,
+    request: Request,
+) -> laravel::Result<StatusCode> {
+    let (kind, status) =
+        LaravelFileReceiver::test_chunk(&request, "sample.txt", &storage, &factory)
+            .await
+            .map_err(|err| laravel::abort_with(err.http_status_code(), err.to_string()))?;
+    Ok(test_chunk_status_code(&kind, status))
+}
+"""
+
+[[example]]
+title = "Assemble chunks without Laravel"
+text = "Use laravel-rust-chunk-upload-core directly with LocalChunkStorage."
+lang = "rust"
+code = """
+use std::path::Path;
+use laravel_rust_chunk_upload_core::{
+    ChunkRequest, ChunkUploadError, CoreConfig, FileReceiver, HandlerFactory, LocalChunkStorage,
+    UploadPayload,
+};
+
+pub fn receive_chunk(disk_root: &Path, body: Vec<u8>) -> Result<bool, ChunkUploadError> {
+    let config = CoreConfig::new().with_use_session_for_name(false);
+    let storage = LocalChunkStorage::new(disk_root, config.clone())?;
+    let req = ChunkRequest::new()
+        .with_param("dzuuid", "upload-1")
+        .with_param("dzchunkindex", "0")
+        .with_param("dztotalchunkcount", "1");
+    let saved = FileReceiver::new(
+        Some(UploadPayload::from_bytes("report.txt", body)),
+        req,
+        &storage,
+        config,
+        &HandlerFactory::default(),
+    )?
+    .receive()?
+    .into_saved()?;
+    Ok(saved.is_finished())
+}
+"""
