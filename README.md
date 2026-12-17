@@ -12,7 +12,7 @@ It detects RFC 7233 `Content-Range` (Blueimp), Plupload, Flow.js, Resumable.js, 
 
 ```toml
 [dependencies]
-laravel-rust-chunk-upload = "0.1"
+laravel-rust-chunk-upload = "0.2"
 ```
 
 ```rust
@@ -114,7 +114,7 @@ Register `ChunkUploadServiceProvider` and configure settings via `CHUNK_UPLOAD_*
 <!-- kit:compatibility -->
 | Crate | Framework | Lowest supported | Latest tested | MSRV |
 | --- | --- | --- | --- | --- |
-| `laravel-rust-chunk-upload` | `laravel-rust` 0.3 | 0.3.0 | 0.3.0 | 1.99 |
+| `laravel-rust-chunk-upload` | `laravel-rust` 0.4 | 0.4.0 | 0.4.0 | 1.99 |
 | `laravel-rust-chunk-upload-core` | none | — | — | 1.99 |
 <!-- /kit:compatibility -->
 

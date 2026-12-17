@@ -16,7 +16,7 @@ authors.workspace = true
 
 [dependencies]
 laravel-rust.workspace = true
-laravel-rust-chunk-upload-core = { version = "0.1.0", path = "../laravel-rust-chunk-upload-core" }
+laravel-rust-chunk-upload-core = { version = "0.2.0", path = "../laravel-rust-chunk-upload-core" }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
