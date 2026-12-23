@@ -2,7 +2,7 @@
 
 Receive resumable and parallel chunked file uploads in Laravel for Rust with automatic protocol detection, quota enforcement, and scheduled stale-chunk cleanup.
 
-Rust port of [`pion/laravel-chunk-upload`](https://github.com/pionl/laravel-chunk-upload) v1.6.3 for Laravel for Rust 0.4, split into a framework-free core crate (`laravel-rust-chunk-upload-core`) and a Laravel adapter crate (`laravel-rust-chunk-upload`).
+Rust port of [`pion/laravel-chunk-upload`](https://github.com/pionl/laravel-chunk-upload) v1.6.3 for Laravel for Rust 0.5, split into a framework-free core crate (`laravel-rust-chunk-upload-core`) and a Laravel adapter crate (`laravel-rust-chunk-upload`).
 
 ## Reading order
 

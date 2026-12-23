@@ -1,7 +1,7 @@
 # laravel-rust-chunk-upload
 
 <!-- kit:badges -->
-[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-rust-chunk-upload/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-rust-chunk-upload/actions/workflows/ci.yml) [![status: alpha](https://img.shields.io/badge/status-alpha-orange?style=flat)](#status-and-licence) [![crates.io](https://img.shields.io/crates/v/laravel-rust-chunk-upload?style=flat&logo=rust&label=crates.io)](https://crates.io/crates/laravel-rust-chunk-upload) [![docs.rs](https://img.shields.io/docsrs/laravel-rust-chunk-upload?style=flat&logo=docsdotrs&label=docs.rs)](https://docs.rs/laravel-rust-chunk-upload) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%2079%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![MSRV 1.99](https://img.shields.io/badge/MSRV-1.99-blue?style=flat&logo=rust)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-rust-chunk-upload/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-rust-chunk-upload/actions/workflows/ci.yml) [![status: alpha](https://img.shields.io/badge/status-alpha-orange?style=flat)](#status-and-licence) [![crates.io](https://img.shields.io/crates/v/laravel-rust-chunk-upload?style=flat&logo=rust&label=crates.io)](https://crates.io/crates/laravel-rust-chunk-upload) [![docs.rs](https://img.shields.io/docsrs/laravel-rust-chunk-upload?style=flat&logo=docsdotrs&label=docs.rs)](https://docs.rs/laravel-rust-chunk-upload) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%2079%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![MSRV 1.99](https://img.shields.io/badge/MSRV-1.99-blue?style=flat&logo=rust)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE) [![Discord](https://img.shields.io/badge/community-Discord-5865F2?style=flat&logo=discord)](https://bowerbird.si/community)
 <!-- /kit:badges -->
 
 Rust port of [`pion/laravel-chunk-upload`](https://github.com/pionl/laravel-chunk-upload): resumable and parallel chunked file uploads for Laravel for Rust.
@@ -12,7 +12,7 @@ It detects RFC 7233 `Content-Range` (Blueimp), Plupload, Flow.js, Resumable.js, 
 
 ```toml
 [dependencies]
-laravel-rust-chunk-upload = "0.2"
+laravel-rust-chunk-upload = "0.3"
 ```
 
 ```rust
@@ -114,7 +114,7 @@ Register `ChunkUploadServiceProvider` and configure settings via `CHUNK_UPLOAD_*
 <!-- kit:compatibility -->
 | Crate | Framework | Lowest supported | Latest tested | MSRV |
 | --- | --- | --- | --- | --- |
-| `laravel-rust-chunk-upload` | `laravel-rust` 0.4 | 0.4.0 | 0.4.0 | 1.99 |
+| `laravel-rust-chunk-upload` | `laravel-rust` 0.5 | 0.5.0 | 0.5.0 | 1.99 |
 | `laravel-rust-chunk-upload-core` | none | — | — | 1.99 |
 <!-- /kit:compatibility -->
 
