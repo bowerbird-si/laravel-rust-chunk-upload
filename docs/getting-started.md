@@ -5,7 +5,7 @@ Install `laravel-rust-chunk-upload`, register `ChunkUploadServiceProvider`, and 
 ## Prerequisites
 
 - Rust 1.99 or newer (edition 2024)
-- A Laravel for Rust 0.5 application with a configured storage disk (default `local`)
+- A Laravel for Rust 0.7 application with a configured storage disk (default `local`)
 
 ## Installation
 
