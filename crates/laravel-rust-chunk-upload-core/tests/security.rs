@@ -856,3 +856,33 @@ fn sequential_order_content_range_chunk_count_single_isolation_and_flow_timeout_
     let h_si = factory.resolve(&simple_req, "doc.pdf", &config, None).unwrap();
     assert_ne!(h_pl.storage_key(), h_si.storage_key());
 }
+
+#[test]
+fn local_manifest_and_listing_faults() {
+    use laravel_rust_chunk_upload_core::UploadManifest;
+    let root = TempDir::new().unwrap();
+    let store = LocalChunkStorage::new(root.path(), CoreConfig::default()).unwrap();
+    let key = StorageKey::unique_single("sample.bin", 1, 1);
+    let state = UploadManifest::new_parallel(2, None);
+    store.write_manifest_atomic(&key, &state).unwrap();
+    let path = root.path().join(key.manifest_path(store.chunks_root()));
+    let bytes = fs::read(&path).unwrap();
+    fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+    assert!(store.read_manifest(&key).is_err());
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(store.write_manifest_atomic(&key, &state).is_err());
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    fs::remove_dir(&path).unwrap();
+    store.write_manifest_atomic(&key, &state).unwrap();
+    let dir = root.path().join(key.upload_dir(store.chunks_root()));
+    fs::write(&dir, b"not a directory").unwrap();
+    assert!(store.list_parallel_parts(&key).is_err());
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert!(
+        !root
+            .path()
+            .join(key.merged_file_path(store.chunks_root()))
+            .exists()
+    );
+}

@@ -33,7 +33,7 @@ Any present `Content-Range` header must match exact `bytes <start>-<end>/<total>
 Concurrent requests are serialized on fixed-size lock stripes (`LOCK_STRIPES = 64`), bounding lock memory to a constant across the process lifetime:
 
 - **`LocalChunkStorage`:** pairs each in-process mutex stripe with a persistent OS advisory lock file (`<chunks_root>/.locks/stripe-NN.lock`) that is never unlinked, coordinating across both threads and local processes, with POSIX atomic rename for final installation.
-- **`DiskChunkStorage`:** uses fixed in-process async mutex stripes and delegates final moves to `laravel::storage::Disk::move_to` (atomic rename on local disks; copy-and-delete on object stores). For multi-process deployments sharing a disk, coordinate both HTTP upload workers and any separate `uploads:clear` scheduler or CLI process—sticky HTTP routing alone does not synchronize a separate cleanup process against active uploads.
+- **`DiskChunkStorage`:** uses fixed in-process async mutex stripes and delegates final moves to `laravel::storage::Disk::move_to` (atomic rename on local disks; copy-and-delete on object stores). When several machines share a remote disk, route all chunks of one upload to the same worker and run cleanup there, or provide a shared lock covering writes and `uploads:clear`. Sticky routing alone cannot coordinate a separate cleanup process.
 
 Under the lock, an immutable upload manifest binds `total_chunks`, `declared_total_bytes`, sequential `next_chunk_index`, and `completed` state. Changing `total_chunks` mid-upload or sending out-of-order sequential chunks returns HTTP `400`, and replaying a completed upload returns HTTP `409 Conflict` without overwriting the already-issued file.
 

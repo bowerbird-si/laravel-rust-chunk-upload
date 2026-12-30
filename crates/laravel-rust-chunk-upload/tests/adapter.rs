@@ -154,9 +154,28 @@ async fn adapter_config_defaults_and_handler_overrides_work() {
     assert!(cfg.use_session_for_name);
     assert!(!cfg.use_browser_for_name);
     assert!(!cfg.logging_enabled);
-    assert!(cfg.handlers_custom.is_empty());
-    assert!(cfg.handlers_override.is_empty());
-    assert_eq!(ClearChunksCommand::SIGNATURE, "uploads:clear");
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../conformance/fixtures/config-defaults.json")).unwrap();
+    let case = |id: &str| {
+        fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap()
+    };
+    assert_eq!(
+        json!(cfg.handlers_custom),
+        case("config-handlers-custom")["default"]
+    );
+    assert_eq!(
+        json!(cfg.handlers_override),
+        case("config-handlers-override")["default"]
+    );
+    assert_eq!(
+        ClearChunksCommand::SIGNATURE,
+        case("command-clear-signature")["name"]
+    );
 
     // Override list limits detection to Dropzone only.
     let tmp2 = TempDir::new().unwrap();

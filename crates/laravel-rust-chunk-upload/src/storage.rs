@@ -1748,3 +1748,51 @@ fn concat_disk_parts_stream(
         failed: false,
     })
 }
+
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+    use laravel::{Application, config::filesystems};
+    use std::fs;
+
+    #[tokio::test]
+    async fn disk_manifest_and_listing_faults() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().to_owned();
+        let app = Application::configure()
+            .with_env("APP_ENV", "testing")
+            .with_config(move |cfg, _| {
+                cfg.filesystems.disks.insert(
+                    "local".into(),
+                    filesystems::DiskConfig::Local(filesystems::LocalDisk::new(root.clone())),
+                );
+            })
+            .with_providers(|providers| {
+                providers.add(crate::ChunkUploadServiceProvider::new());
+            })
+            .create();
+        let store = app.resolve::<DiskChunkStorage>().await;
+        let key = StorageKey::unique_single("sample.bin", 1, 1);
+        let state = UploadManifest::new_parallel(2, None);
+        store.write_manifest(&key, &state).await?;
+        let path = tmp.path().join(key.manifest_path(store.chunks_root()));
+        let bytes = fs::read(&path)?;
+        fs::write(&path, &bytes[..bytes.len() / 2])?;
+        assert!(store.read_manifest(&key).await.is_err());
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        assert!(store.write_manifest(&key, &state).await.is_err());
+        fs::remove_dir(&path)?;
+        store.write_manifest(&key, &state).await?;
+        let dir = tmp.path().join(key.upload_dir(store.chunks_root()));
+        fs::write(&dir, b"not a directory")?;
+        assert!(store.list_parallel_parts_with_sizes(&key).await.is_err());
+        assert_eq!(fs::read(path)?, bytes);
+        assert!(
+            !tmp.path()
+                .join(key.merged_file_path(store.chunks_root()))
+                .exists()
+        );
+        Ok(())
+    }
+}
