@@ -119,7 +119,7 @@ Register `ChunkUploadServiceProvider` and configure settings via `CHUNK_UPLOAD_*
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-23 tests · 79 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
+25 tests · 79 PHP fixtures · 4 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
