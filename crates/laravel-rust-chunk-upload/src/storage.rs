@@ -1771,7 +1771,7 @@ mod fault_tests {
                 providers.add(crate::ChunkUploadServiceProvider::new());
             })
             .create();
-        app.scope(async {
+        app.scope(async || {
             let store = app.resolve::<DiskChunkStorage>().await;
             let key = StorageKey::unique_single("sample.bin", 1, 1);
             let state = UploadManifest::new_parallel(2, None);
